@@ -7,8 +7,10 @@ Zumo32U4IMU imu;
 Zumo32U4Encoders encoders;
 Zumo32U4LineSensors lineSensors;
 Zumo32U4ButtonA buttonA;
+Zumo32U4ProximitySensors proxSensors;
 
 const bool DEBUG = false;            // true = motors stay off, roll the wheels by hand to calibrate
+const bool PROX_DEBUG = true;
 
 
 // ---------- Line sensors: 0 = far left, 1 = middle, 2 = far right ----------
@@ -16,15 +18,26 @@ const bool DEBUG = false;            // true = motors stay off, roll the wheels 
 uint16_t lineSensorValues[NUM_SENSORS];
 const uint16_t LINE_THRESHOLD = 800; // above this = dark (black tape)
 
+// ---------- Proximity sensors ----------
+const int Prox_Limit = 4;
+const uint32_t PROX_WAIT_MS     = 3000;  // how long to stand still after finding something
+const uint32_t PROX_COOLDOWN_MS = 1500;  // ignore the sensor after resuming, so the same object doesn't retrigger
+
+bool proxWaiting = false;
+uint32_t waitUntil = 0;                  // millis() timestamp when the wait ends
+uint32_t proxIgnoreUntil = 0;
+bool proxCheck = true;
+uint32_t lastProxPrint = 0;
+
 // ---------- Speeds ----------
-const int BASE_SPEED = 150;          // 0-400
+const int BASE_SPEED = 80;          // 0-400
 const int TURN_SPEED = 100;
 const int MAX_CORRECTION = 100;
 
 // ---------- Pattern distances, in encoder counts (tune these) ----------
 const long ARM_COUNTS     = 300;     // after a turn, ignore the line for this long
 const long ADVANCE_COUNTS = 300;     // roll forward after seeing the line so the wheels are over it
-const long FOLLOW_COUNTS  = 745;     // how far to follow the line before turning back
+const long FOLLOW_COUNTS  =  1474;     // how far to follow the line before turning back
 
 // ---------- Turning ----------
 const float TURN_LEAD = 5.0;         // stop turning this many degrees early (coasting)
@@ -105,6 +118,28 @@ void updateEncoders() {
   distRight += encoders.getCountsAndResetRight();
 }
 
+void updateProx() {
+  if (millis() < proxIgnoreUntil) return;
+
+  proxSensors.read();
+  int l = proxSensors.countsRightWithLeftLeds();
+  int r = proxSensors.countsRightWithRightLeds();
+  int rightSensor = l + r;
+
+  if (PROX_DEBUG && millis() - lastProxPrint >= 100) {
+    lastProxPrint = millis();
+    Serial.print(l); Serial.print(' ');
+    Serial.print(r); Serial.print(" sum="); Serial.println(rightSensor);
+  }
+  
+  if (rightSensor >= Prox_Limit) {
+    proxWaiting = true;
+    waitUntil = millis() + PROX_WAIT_MS;
+    motors.setSpeeds(0, 0);
+    Serial.println(F("OBJECT DETECTED - WAITING"));
+  }
+}
+
 long avgDist() {
   return (distLeft + distRight) / 2;
 }
@@ -140,6 +175,11 @@ void driveStraight() {
     int right = constrain(BASE_SPEED + (int)correction, -400, 400);
     motors.setSpeeds(left, right);
   }
+
+  if(proxCheck == true){
+    updateProx();
+  }
+
 }
 
 // Tape under the middle sensor. A side sensor seeing tape means the tape is
@@ -257,6 +297,23 @@ void alignBack(bool leftDark, bool middleDark, bool rightDark, long travelled) {
   motors.setSpeeds(left, right);
 }
 
+// Returns true while waiting, so loop() can skip the rest of the driving logic.
+bool handleProxWait() {
+  if (!proxWaiting) return false;
+
+  motors.setSpeeds(0, 0);
+  ledGreen((millis() / 200) % 2);            // blink to show it found something
+
+  if ((int32_t)(millis() - waitUntil) >= 0) { // overflow-safe time check
+    proxWaiting = false;
+    ledGreen(0);
+    proxIgnoreUntil = millis() + PROX_COOLDOWN_MS;
+    resyncEncoders();                         // don't let the pause count as trim data
+    lastFollowMicros = micros();
+  }
+  return true;
+}
+
 void setup() {
   Serial.begin(9600);
   Wire.begin();
@@ -270,6 +327,11 @@ void setup() {
 
   uint8_t linePins[] = { SENSOR_DOWN1, SENSOR_DOWN3, SENSOR_DOWN5 };
   lineSensors.init(linePins, NUM_SENSORS);
+
+  uint16_t levels[] = { 4, 15, 32, 55, 85, 120, 170, 230 };
+  proxSensors.setBrightnessLevels(levels, 8);
+
+  proxSensors.initThreeSensors();
 
   if (DEBUG) calibrationMode();   // never returns, the motors stay off
 
@@ -291,8 +353,9 @@ void setup() {
 }
 
 void loop() {
-  updateHeading();             // no delay() anywhere in the loop
+  updateHeading();
   updateEncoders();
+  if (handleProxWait()) return;   // standing still, but the gyro keeps integrating
 
   lineSensors.read(lineSensorValues, QTR_EMITTERS_ON);
   bool leftDark   = lineSensorValues[0] > LINE_THRESHOLD;
@@ -302,6 +365,7 @@ void loop() {
 
   switch (SEQUENCE[seqIndex]) {
     case DRIVE_TO_LINE:
+      proxCheck = true;
       driveStraight();
       if (!lineSeen) {
         if (travelled > ARM_COUNTS && (leftDark || middleDark || rightDark)) {
@@ -314,6 +378,7 @@ void loop() {
       break;
 
     case FOLLOW_LINE:
+      proxCheck = false;
       followLine(leftDark, rightDark);
       if (travelled >= FOLLOW_COUNTS) nextAction();
       break;
