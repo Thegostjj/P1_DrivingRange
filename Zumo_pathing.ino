@@ -16,16 +16,44 @@ const bool PROX_DEBUG = true;
 // ---------- Line sensors: 0 = far left, 1 = middle, 2 = far right ----------
 #define NUM_SENSORS 3
 uint16_t lineSensorValues[NUM_SENSORS];
-const uint16_t LINE_THRESHOLD = 800; // above this = dark (black tape)
+const uint16_t LINE_THRESHOLD  = 800; // above this = dark (black tape)
+// White = reading BELOW these values (lower = more reflective). From the roll-over log:
+// floor reads ~240 / 130 / 240 and the white patch ~140 / 75 / 140 (left / middle / right).
+const uint16_t WHITE_THRESHOLD[NUM_SENSORS] = { 190, 98, 190 };
+const bool WHITE_NEEDS_ALL = false;   // false = any sensor on white counts as the border, true = all three must be on white
 
 // ---------- Proximity sensors ----------
-const int Prox_Limit = 4;
-const uint32_t PROX_WAIT_MS     = 3000;  // how long to stand still after finding something
-const uint32_t PROX_COOLDOWN_MS = 1500;  // ignore the sensor after resuming, so the same object doesn't retrigger
+const int Prox_Limit = 7;                // side sensor sum (both LED sides) at or above this = object
+const uint32_t PROX_COOLDOWN_MS = 1500;  // only used if an object is still there after MAX_OBJECT_CYCLES
 
-bool proxWaiting = false;
-uint32_t waitUntil = 0;                  // millis() timestamp when the wait ends
+// Turning to face an object
+const int      FACE_MIN_SUM     = 7;     // front sensor sum needed to count as "seeing" the object
+const int      FACE_TOLERANCE   = 1;     // front left/right LED counts may differ by this much = facing it
+const int      FACE_TURN_SPEED  = 80;    // keep it slow so the front sensor doesn't skip past the object
+const uint32_t FACE_TIMEOUT_MS  = 4000;  // give up if the object is never found
+const float    FACE_MAX_TURN    = 120.0; // degrees away from the lane direction before giving up
+const float    FACE_MIN_TURN    = 60.0;  // degrees it must turn towards the object before "facing" counts,
+                                         // so it ignores farther objects it sweeps past on the way (tune this)
+const float    RETURN_TOLERANCE = 2.0;   // degrees, when turning back to the lane direction
+
+// Driving to the object and back
+const int      APPROACH_SPEED      = 100;   // speed forwards to the object and backwards again (0-400)
+const long     APPROACH_MAX_COUNTS = 2000;  // stop going forwards after this many counts even if no white is found
+const uint32_t PROX_SETTLE_MS      = 300;   // stand still this long before re-checking for more objects
+const uint8_t  MAX_OBJECT_CYCLES   = 5;     // max objects handled in a row, so it can never loop forever
+
+enum ProxState { PROX_IDLE, PROX_FACING, PROX_APPROACHING, PROX_BACKING, PROX_RETURNING, PROX_CHECKING };
+ProxState proxState = PROX_IDLE;
+int faceDir = 0;                         // +1 = object on the left, -1 = on the right
+bool faceFailed = false;                 // true if the object was never found while turning
+uint32_t faceStartMs = 0;
+float faceStartHeading = 0;              // heading when the turn towards the object began
+uint32_t settleUntil = 0;
+float approachHeading = 0;               // heading held while driving to the object and back
+long approachStart = 0;                  // encoder average where the drive to the object began
+uint8_t objectCycles = 0;
 uint32_t proxIgnoreUntil = 0;
+bool proxArmed = true;                   // after a stubborn object, the sides must clear before triggering again
 bool proxCheck = true;
 uint32_t lastProxPrint = 0;
 
@@ -87,6 +115,9 @@ float targetHeading = 0;             // ideal direction of the current lane (abs
 long segStart = 0;                   // encoder average at the start of the current action
 bool lineSeen = false;
 
+void resetPID();                     // defined further down
+void resetPIDTo(float sp);
+
 // ---------------------------------------------------------------------------
 
 void calibrateGyro() {
@@ -118,28 +149,6 @@ void updateEncoders() {
   distRight += encoders.getCountsAndResetRight();
 }
 
-void updateProx() {
-  if (millis() < proxIgnoreUntil) return;
-
-  proxSensors.read();
-  int l = proxSensors.countsRightWithLeftLeds();
-  int r = proxSensors.countsRightWithRightLeds();
-  int rightSensor = l + r;
-
-  if (PROX_DEBUG && millis() - lastProxPrint >= 100) {
-    lastProxPrint = millis();
-    Serial.print(l); Serial.print(' ');
-    Serial.print(r); Serial.print(" sum="); Serial.println(rightSensor);
-  }
-  
-  if (rightSensor >= Prox_Limit) {
-    proxWaiting = true;
-    waitUntil = millis() + PROX_WAIT_MS;
-    motors.setSpeeds(0, 0);
-    Serial.println(F("OBJECT DETECTED - WAITING"));
-  }
-}
-
 long avgDist() {
   return (distLeft + distRight) / 2;
 }
@@ -149,9 +158,63 @@ void resyncEncoders() {
   lastDistRight = distRight;
 }
 
+// Reads the side sensors. Returns true if one of them sees an object, and sets
+// faceDir to the side with the stronger reading (+1 = left, -1 = right).
+bool sideObjectSeen() {
+  proxSensors.read();
+  int leftSide  = proxSensors.countsLeftWithLeftLeds()  + proxSensors.countsLeftWithRightLeds();
+  int rightSide = proxSensors.countsRightWithLeftLeds() + proxSensors.countsRightWithRightLeds();
+
+  if (PROX_DEBUG && millis() - lastProxPrint >= 100) {
+    lastProxPrint = millis();
+    int frontSum = proxSensors.countsFrontWithLeftLeds() + proxSensors.countsFrontWithRightLeds();
+    Serial.print(F("L=")); Serial.print(leftSide);
+    Serial.print(F(" F=")); Serial.print(frontSum);
+    Serial.print(F(" R=")); Serial.println(rightSide);
+  }
+
+  if (leftSide >= Prox_Limit || rightSide >= Prox_Limit) {
+    faceDir = (leftSide > rightSide) ? +1 : -1;
+    return true;
+  }
+  return false;
+}
+
+void startFacing() {
+  faceStartMs = millis();
+  faceStartHeading = heading;
+  faceFailed = false;
+  proxState = PROX_FACING;
+  motors.setSpeeds(0, 0);
+  Serial.println(faceDir > 0 ? F("OBJECT LEFT - TURNING TO FACE IT")
+                             : F("OBJECT RIGHT - TURNING TO FACE IT"));
+}
+
+// Called while driving. If a side sensor sees an object, the object sequence
+// starts (handled in handleProx()).
+void updateProx() {
+  if (proxState != PROX_IDLE) return;
+  if (millis() < proxIgnoreUntil) return;
+
+  bool seen = sideObjectSeen();
+
+  // After a stubborn object, wait until the sides are clear before we can trigger again
+  if (!proxArmed) {
+    if (!seen) proxArmed = true;
+    return;
+  }
+
+  if (seen) {
+    objectCycles = 1;
+    startFacing();
+  }
+}
+
 // Gyro PID holds Setpoint. The encoders learn the motors' built-in left/right
 // mismatch (trim) while the robot is going straight, so the PID has less to fix.
-void driveStraight() {
+// baseSpeed is negative when driving backwards.
+void driveStraight(int baseSpeed) {
+  bool forwards = baseSpeed > 0;
   Input = heading;
   if (myPID.Compute()) {
     double error = heading - Setpoint;
@@ -160,23 +223,23 @@ void driveStraight() {
     long dL = distLeft - lastDistLeft;
     long dR = distRight - lastDistRight;
     resyncEncoders();
-    if (fabs(Output) < 15) {         // only learn while actually going straight
-      trim += KTRIM * (dL - dR);     // left wheel moved more -> slow the left one down
+    if (forwards && fabs(Output) < 15) {   // only learn while actually going straight forwards
+      trim += KTRIM * (dL - dR);           // left wheel moved more -> slow the left one down
       trim = constrain(trim, -TRIM_MAX, TRIM_MAX);
     }
-    correction += trim;
+    correction += forwards ? trim : -trim; // the mismatch works the other way round in reverse
 
     if (fabs(error) > HEADING_LIMIT) {
       if (error > 0) correction = min(correction, (double)-FORCED_CORRECTION);
       else           correction = max(correction, (double)FORCED_CORRECTION);
     }
 
-    int left  = constrain(BASE_SPEED - (int)correction, -400, 400);
-    int right = constrain(BASE_SPEED + (int)correction, -400, 400);
+    int left  = constrain(baseSpeed - (int)correction, -400, 400);
+    int right = constrain(baseSpeed + (int)correction, -400, 400);
     motors.setSpeeds(left, right);
   }
 
-  if(proxCheck == true){
+  if (proxCheck == true && forwards) {
     updateProx();
   }
 
@@ -198,7 +261,7 @@ void followLine(bool leftDark, bool rightDark) {
     Setpoint += dir * NUDGE_RATE * dt;
     Setpoint = constrain(Setpoint, targetHeading - MAX_NUDGE, targetHeading + MAX_NUDGE);
   }
-  driveStraight();
+  driveStraight(BASE_SPEED);
 }
 
 void startAction() {
@@ -218,11 +281,15 @@ void nextAction() {
   startAction();
 }
 
-void resetPID() {
-  Setpoint = targetHeading;
+void resetPIDTo(float sp) {
+  Setpoint = sp;
   Output = 0;
   myPID.SetMode(MANUAL);
   myPID.SetMode(AUTOMATIC);
+}
+
+void resetPID() {
+  resetPIDTo(targetHeading);
 }
 
 void finishTurn() {
@@ -297,19 +364,140 @@ void alignBack(bool leftDark, bool middleDark, bool rightDark, long travelled) {
   motors.setSpeeds(left, right);
 }
 
-// Returns true while waiting, so loop() can skip the rest of the driving logic.
-bool handleProxWait() {
-  if (!proxWaiting) return false;
-
+// Hands control back to the normal pattern.
+// objectStillThere = true if something is still beside us (don't retrigger on it at once).
+void endProx(bool objectStillThere) {
   motors.setSpeeds(0, 0);
-  ledGreen((millis() / 200) % 2);            // blink to show it found something
+  ledGreen(0);
+  resetPID();                                    // Setpoint = lane direction again
+  resyncEncoders();                              // don't let the manoeuvre count as trim data
+  lastFollowMicros = micros();
+  proxArmed = !objectStillThere;
+  proxIgnoreUntil = objectStillThere ? millis() + PROX_COOLDOWN_MS : 0;
+  proxState = PROX_IDLE;
+}
 
-  if ((int32_t)(millis() - waitUntil) >= 0) { // overflow-safe time check
-    proxWaiting = false;
-    ledGreen(0);
-    proxIgnoreUntil = millis() + PROX_COOLDOWN_MS;
-    resyncEncoders();                         // don't let the pause count as trim data
-    lastFollowMicros = micros();
+// Object handling, step by step:
+//   FACING      turn towards the side that saw it until the FRONT sensor sees it centred
+//   APPROACHING drive forwards (holding that heading), counting encoder steps,
+//               until the line sensors read white (see WHITE_THRESHOLD / WHITE_NEEDS_ALL)
+//   BACKING     drive backwards the same number of steps, to where we were
+//   RETURNING   turn back to the lane direction (targetHeading) with the gyro
+//   CHECKING    look again for more objects before moving on
+// Returns true while busy, so loop() can skip the rest of the driving logic.
+bool handleProx() {
+  if (proxState == PROX_IDLE) return false;
+
+  switch (proxState) {
+    case PROX_FACING: {
+      proxSensors.read();
+      int fl = proxSensors.countsFrontWithLeftLeds();
+      int fr = proxSensors.countsFrontWithRightLeds();
+
+      // Degrees turned towards the object so far (heading is positive to the left, faceDir +1 = left)
+      float turned = faceDir * (heading - faceStartHeading);
+
+      // Facing it = turned far enough, front sensor sees it, and both LED sides see about the same
+      bool facing = (turned >= FACE_MIN_TURN) &&
+                    (fl + fr >= FACE_MIN_SUM) && (abs(fl - fr) <= FACE_TOLERANCE);
+      bool timedOut = (millis() - faceStartMs) > FACE_TIMEOUT_MS;
+      bool tooFar = fabs(heading - targetHeading) > FACE_MAX_TURN;
+
+      if (PROX_DEBUG && millis() - lastProxPrint >= 100) {
+        lastProxPrint = millis();
+        Serial.print(F("FACING fl=")); Serial.print(fl);
+        Serial.print(F(" fr="));      Serial.print(fr);
+        Serial.print(F(" turned="));  Serial.println(turned);
+      }
+
+      if (facing) {
+        motors.setSpeeds(0, 0);
+        approachHeading = heading;               // drive straight along the way we are facing
+        resetPIDTo(approachHeading);
+        approachStart = avgDist();               // remember where the drive began
+        resyncEncoders();
+        proxState = PROX_APPROACHING;
+        Serial.println(F("FACING OBJECT - DRIVING TO IT"));
+      } else if (timedOut || tooFar) {
+        motors.setSpeeds(0, 0);
+        faceFailed = true;
+        proxState = PROX_RETURNING;
+        Serial.println(F("OBJECT LOST - RETURNING"));
+      } else {
+        // faceDir +1 = turn left, -1 = turn right
+        motors.setSpeeds(-faceDir * FACE_TURN_SPEED, faceDir * FACE_TURN_SPEED);
+      }
+      break;
+    }
+
+    case PROX_APPROACHING: {
+      lineSensors.read(lineSensorValues, QTR_EMITTERS_ON);
+      long driven = avgDist() - approachStart;   // encoder steps counted so far
+      bool w0 = lineSensorValues[0] < WHITE_THRESHOLD[0];
+      bool w1 = lineSensorValues[1] < WHITE_THRESHOLD[1];
+      bool w2 = lineSensorValues[2] < WHITE_THRESHOLD[2];
+      bool white = WHITE_NEEDS_ALL ? (w0 && w1 && w2) : (w0 || w1 || w2);
+
+      if (white || driven >= APPROACH_MAX_COUNTS) {
+        motors.setSpeeds(0, 0);
+        resetPIDTo(approachHeading);
+        resyncEncoders();
+        proxState = PROX_BACKING;
+        Serial.print(F("REACHED WHITE - BACKING "));
+        Serial.print(driven);
+        Serial.println(F(" counts"));
+      } else {
+        driveStraight(APPROACH_SPEED);
+      }
+      break;
+    }
+
+    case PROX_BACKING:
+      if (avgDist() - approachStart <= 0) {      // back where the drive began
+        motors.setSpeeds(0, 0);
+        proxState = PROX_RETURNING;
+      } else {
+        driveStraight(-APPROACH_SPEED);
+      }
+      break;
+
+    case PROX_RETURNING: {
+      float err = heading - targetHeading;       // positive = turned too far left
+      if (err > RETURN_TOLERANCE) {
+        motors.setSpeeds(FACE_TURN_SPEED, -FACE_TURN_SPEED);    // turn right
+      } else if (err < -RETURN_TOLERANCE) {
+        motors.setSpeeds(-FACE_TURN_SPEED, FACE_TURN_SPEED);    // turn left
+      } else {
+        motors.setSpeeds(0, 0);
+        if (faceFailed) {
+          endProx(true);                         // never found it, don't try again on the same thing
+        } else {
+          resetPID();
+          settleUntil = millis() + PROX_SETTLE_MS;
+          proxState = PROX_CHECKING;
+        }
+      }
+      break;
+    }
+
+    case PROX_CHECKING: {
+      motors.setSpeeds(0, 0);
+      if ((int32_t)(millis() - settleUntil) < 0) break;   // let the robot settle first
+
+      bool seen = sideObjectSeen();
+      if (seen && objectCycles < MAX_OBJECT_CYCLES) {
+        objectCycles++;
+        Serial.println(F("ANOTHER OBJECT"));
+        startFacing();
+      } else {
+        endProx(seen);                           // seen here means we hit the cycle limit
+        Serial.println(F("PATH CLEAR - CONTINUING"));
+      }
+      break;
+    }
+
+    default:
+      break;
   }
   return true;
 }
@@ -355,7 +543,7 @@ void setup() {
 void loop() {
   updateHeading();
   updateEncoders();
-  if (handleProxWait()) return;   // standing still, but the gyro keeps integrating
+  if (handleProx()) return;       // object sequence running, but the gyro keeps integrating
 
   lineSensors.read(lineSensorValues, QTR_EMITTERS_ON);
   bool leftDark   = lineSensorValues[0] > LINE_THRESHOLD;
@@ -366,7 +554,7 @@ void loop() {
   switch (SEQUENCE[seqIndex]) {
     case DRIVE_TO_LINE:
       proxCheck = true;
-      driveStraight();
+      driveStraight(BASE_SPEED);
       if (!lineSeen) {
         if (travelled > ARM_COUNTS && (leftDark || middleDark || rightDark)) {
           lineSeen = true;
