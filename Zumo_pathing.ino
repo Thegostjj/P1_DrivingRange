@@ -10,15 +10,19 @@ Zumo32U4ButtonA buttonA;
 Zumo32U4ProximitySensors proxSensors;
 
 const bool DEBUG = false;            // true = motors stay off, roll the wheels by hand to calibrate
-const bool PROX_DEBUG = false;
+const bool PROX_DEBUG = true;
 
 
 // ---------- Line sensors: 0 = far left, 1 = middle, 2 = far right ----------
 #define NUM_SENSORS 3
 uint16_t lineSensorValues[NUM_SENSORS];
-const uint16_t LINE_THRESHOLD[NUM_SENSORS] = { 700, 450, 680 }; //true above this = dark (black tape) 900 450 900
-// White = reading BELOW these values (lower = more reflective). From the roll-over log:
-// floor reads ~240 / 130 / 240 and the white patch ~140 / 75 / 140 (left / middle / right).
+// Readings (left / middle / right) from the white -> floor -> black roll-over log:
+//   white  ~ 72-80  / 72-80   / 140-148
+//   floor  ~ 212-316 / 96-196 / 212-340
+//   black  ~ 1136+  / 704-764 / 1016+
+// Black = reading ABOVE these values (the middle sensor never gets above ~764 on tape, so one shared 800 missed it).
+const uint16_t LINE_THRESHOLD[NUM_SENSORS] = { 700, 450, 680 };
+// White = reading BELOW these values (lower = more reflective).
 const uint16_t WHITE_THRESHOLD[NUM_SENSORS] = { 100, 80, 160 };
 const bool WHITE_NEEDS_ALL = false;   // false = any sensor on white counts as the border, true = all three must be on white
 
@@ -95,31 +99,36 @@ float trim = 0;                      // learned left/right motor mismatch
 const float KTRIM = 0.2;             // how fast the trim learns
 const float TRIM_MAX = 30;
 
-// ---------- Squaring up against the tape border (backing up) ----------
-const int  ALIGN_SPEED      = 80;    // reverse speed, keep it slow
-const long ALIGN_MAX_COUNTS = 600;   // give up and carry on if no border is found by now
+// ---------- Squaring up against the tape border ----------
+const int   ALIGN_SPEED      = 80;    // wheel speed while squaring up, keep it slow
+const long  ALIGN_MAX_COUNTS = 600;   // per wheel (~4 cm): give up on that side if its edge isn't found within this
+const float ALIGN_MAX_FIX    = 20.0;  // degrees: if the tape edge says the heading is off by more than this, don't trust it
+const uint8_t ALIGN_CONFIRM  = 2;     // a sensor must see the edge this many samples in a row
 
 bool alignInit = false;
-bool alignStart[3];                  // sensor state (dark?) when the backing began
-bool atEdge[3];                      // has this sensor crossed the border yet
+bool alignStartDark[2];              // [0] = left sensor, [1] = right sensor: was it on the tape when we began?
+bool alignDone[2];                   // this side is finished (edge found, or gave up)
+bool alignFound[2];                  // this side really found the edge
+uint8_t alignSeen[2];                // samples in a row that the edge has been seen
+long alignStartDist[2];              // wheel encoder totals when we began
 
 // ---------- The pattern ----------
 enum Action { DRIVE_TO_LINE, TURN_RIGHT, TURN_LEFT, FOLLOW_LINE, ALIGN_BACK, FOLLOW_HOME, STOP };
 const Action SEQUENCE[] = {
-  DRIVE_TO_LINE, TURN_RIGHT, FOLLOW_LINE, TURN_RIGHT, ALIGN_BACK,
-  DRIVE_TO_LINE, TURN_LEFT,  FOLLOW_LINE, TURN_LEFT,  ALIGN_BACK
+  DRIVE_TO_LINE, ALIGN_BACK, TURN_RIGHT, FOLLOW_LINE, TURN_RIGHT, ALIGN_BACK,
+  DRIVE_TO_LINE, ALIGN_BACK, TURN_LEFT,  FOLLOW_LINE, TURN_LEFT,  ALIGN_BACK
 };
 const uint8_t SEQ_LEN = sizeof(SEQUENCE) / sizeof(SEQUENCE[0]);
 uint8_t seqIndex = 0;
 
 // Used instead of SEQUENCE once all balls are collected: turn left at the tape on the
 // start side, follow it to the home line (a black line across the end of it), then stop.
-const Action HOME_SEQUENCE[] = { TURN_RIGHT, FOLLOW_HOME, STOP };
+const Action HOME_SEQUENCE[] = { TURN_LEFT, FOLLOW_HOME, STOP };
 const uint8_t HOME_LEN = sizeof(HOME_SEQUENCE) / sizeof(HOME_SEQUENCE[0]);
 uint8_t homeIndex = 0;
 
 // ---------- Collecting balls / going home ----------
-const uint8_t TOTAL_BALLS = 4;        // how many balls there are to collect (set this to your number!)
+const uint8_t TOTAL_BALLS = 5;        // how many balls there are to collect (set this to your number!)
 uint8_t ballsCollected = 0;
 bool goingHome = false;               // true once all balls are in and we've left the pattern
 const long HOME_ARM_COUNTS     = 300;   // after turning, ignore the home line for this long
@@ -128,8 +137,6 @@ const long HOME_MAX_COUNTS     = 3000;  // stop anyway if no home line is found 
 float targetHeading = 0;             // ideal direction of the current lane (absolute, degrees)
 long segStart = 0;                   // encoder average at the start of the current action
 bool lineSeen = false;
-
-uint32_t lastPrint = 0;
 
 void resetPID();                     // defined further down
 void resetPIDTo(float sp);
@@ -233,7 +240,7 @@ void driveStraight(int baseSpeed) {
   bool forwards = baseSpeed > 0;
   Input = heading;
   if (myPID.Compute()) {
-    double error = heading - Setpoint;WHITE_THRESHOLD;
+    double error = heading - Setpoint;
     double correction = Output;
 
     long dL = distLeft - lastDistLeft;
@@ -364,36 +371,67 @@ void calibrationMode() {
   }
 }
 
-// Back up with each side wheel controlled by its own sensor. A sensor "reaches the
-// border" when its dark/light state flips from what it was when backing began
-// (works whether the sensors start on the tape or on the floor). A wheel stops as
-// soon as its sensor hits the border, so the robot pivots square to the tape edge.
-void alignBack(bool leftDark, bool middleDark, bool rightDark, long travelled) {
-  bool dark[3] = { leftDark, middleDark, rightDark };
+// Square the robot up to the FRONT edge of the tape (the edge you meet first when backing up
+// towards it), using the two side sensors, each driving its own wheel.
+//   - a sensor that starts on the floor (in front of the tape): its wheel goes BACK until the sensor sees tape
+//   - a sensor that starts on the tape (the turn left us skewed): its wheel goes FORWARD until it sees floor
+// Either way both sides end on the SAME edge of the tape, so the robot can never finish with one sensor
+// on each side of the tape. The middle sensor isn't needed: if both sides are on the edge, it is square.
+// The gyro heading is only reset if the edge was really found on both sides and the result is plausible.
+void alignBack(bool leftDark, bool rightDark) {
+  bool dark[2] = { leftDark, rightDark };
+  long dist[2] = { distLeft, distRight };
 
   if (!alignInit) {
-    for (uint8_t i = 0; i < 3; i++) { alignStart[i] = dark[i]; atEdge[i] = false; }
+    for (uint8_t i = 0; i < 2; i++) {
+      alignStartDark[i] = dark[i];
+      alignStartDist[i] = dist[i];
+      alignSeen[i] = 0;
+      alignDone[i] = false;
+      alignFound[i] = false;
+    }
     alignInit = true;
   }
-  for (uint8_t i = 0; i < 3; i++) {
-    if (dark[i] != alignStart[i]) atEdge[i] = true;
+
+  int speed[2] = { 0, 0 };
+  for (uint8_t i = 0; i < 2; i++) {
+    if (alignDone[i]) continue;
+
+    bool atEdge = (dark[i] != alignStartDark[i]);        // state flipped = reached the front edge
+    alignSeen[i] = atEdge ? alignSeen[i] + 1 : 0;
+
+    if (alignSeen[i] >= ALIGN_CONFIRM) {
+      alignDone[i] = true;
+      alignFound[i] = true;
+      Serial.print(i == 0 ? F("ALIGN left edge after ") : F("ALIGN right edge after "));
+      Serial.print(labs(dist[i] - alignStartDist[i]));
+      Serial.println(F(" counts"));
+    } else if (labs(dist[i] - alignStartDist[i]) >= ALIGN_MAX_COUNTS) {
+      alignDone[i] = true;                               // never found it, stop this wheel
+    } else {
+      speed[i] = alignStartDark[i] ? ALIGN_SPEED : -ALIGN_SPEED;
+    }
   }
 
-  bool allDone = atEdge[0] && atEdge[1] && atEdge[2];
-  if (allDone || travelled <= -ALIGN_MAX_COUNTS) {
+  if (alignDone[0] && alignDone[1]) {
     motors.setSpeeds(0, 0);
-    heading = targetHeading;       // the tape edge is the truth, so this also cancels gyro drift
+    if (alignFound[0] && alignFound[1]) {
+      float fix = heading - targetHeading;               // how far the gyro was off
+      if (fabs(fix) <= ALIGN_MAX_FIX) {
+        Serial.print(F("ALIGNED, gyro was off by ")); Serial.println(fix);
+        heading = targetHeading;                         // the tape edge is the truth, this also cancels gyro drift
+      } else {
+        Serial.print(F("ALIGN REJECTED, heading off by ")); Serial.println(fix);
+      }
+    } else {
+      Serial.println(F("ALIGN FAILED - keeping gyro heading"));
+    }
     resetPID();
     nextAction();
     return;
   }
 
-  int left  = atEdge[0] ? 0 : -ALIGN_SPEED;
-  int right = atEdge[2] ? 0 : -ALIGN_SPEED;
-  if (atEdge[0] && atEdge[2]) {    // both sides square, creep until the middle one is on it too
-    left = right = -ALIGN_SPEED;
-  }
-  motors.setSpeeds(left, right);
+  motors.setSpeeds(speed[0], speed[1]);
 }
 
 // Hands control back to the normal pattern.
@@ -623,7 +661,7 @@ void loop() {
       break;
     
     case ALIGN_BACK:
-      alignBack(leftDark, middleDark, rightDark, travelled);
+      alignBack(leftDark, rightDark);
       break;
 
     // Follow the tape to the home line: a black line across the end of it makes all
