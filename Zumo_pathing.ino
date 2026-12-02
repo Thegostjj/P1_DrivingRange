@@ -10,16 +10,16 @@ Zumo32U4ButtonA buttonA;
 Zumo32U4ProximitySensors proxSensors;
 
 const bool DEBUG = false;            // true = motors stay off, roll the wheels by hand to calibrate
-const bool PROX_DEBUG = true;
+const bool PROX_DEBUG = false;
 
 
 // ---------- Line sensors: 0 = far left, 1 = middle, 2 = far right ----------
 #define NUM_SENSORS 3
 uint16_t lineSensorValues[NUM_SENSORS];
-const uint16_t LINE_THRESHOLD  = 800; // above this = dark (black tape)
+const uint16_t LINE_THRESHOLD[NUM_SENSORS] = { 700, 450, 680 }; //true above this = dark (black tape) 900 450 900
 // White = reading BELOW these values (lower = more reflective). From the roll-over log:
 // floor reads ~240 / 130 / 240 and the white patch ~140 / 75 / 140 (left / middle / right).
-const uint16_t WHITE_THRESHOLD[NUM_SENSORS] = { 190, 98, 190 };
+const uint16_t WHITE_THRESHOLD[NUM_SENSORS] = { 100, 80, 160 };
 const bool WHITE_NEEDS_ALL = false;   // false = any sensor on white counts as the border, true = all three must be on white
 
 // ---------- Proximity sensors ----------
@@ -29,7 +29,7 @@ const uint32_t PROX_COOLDOWN_MS = 1500;  // only used if an object is still ther
 // Turning to face an object
 const int      FACE_MIN_SUM     = 7;     // front sensor sum needed to count as "seeing" the object
 const int      FACE_TOLERANCE   = 1;     // front left/right LED counts may differ by this much = facing it
-const int      FACE_TURN_SPEED  = 80;    // keep it slow so the front sensor doesn't skip past the object
+const int      FACE_TURN_SPEED  = 100;    // keep it slow so the front sensor doesn't skip past the object
 const uint32_t FACE_TIMEOUT_MS  = 4000;  // give up if the object is never found
 const float    FACE_MAX_TURN    = 120.0; // degrees away from the lane direction before giving up
 const float    FACE_MIN_TURN    = 60.0;  // degrees it must turn towards the object before "facing" counts,
@@ -58,7 +58,7 @@ bool proxCheck = true;
 uint32_t lastProxPrint = 0;
 
 // ---------- Speeds ----------
-const int BASE_SPEED = 80;          // 0-400
+const int BASE_SPEED = 120;          // 0-400
 const int TURN_SPEED = 100;
 const int MAX_CORRECTION = 100;
 
@@ -104,16 +104,32 @@ bool alignStart[3];                  // sensor state (dark?) when the backing be
 bool atEdge[3];                      // has this sensor crossed the border yet
 
 // ---------- The pattern ----------
-enum Action { DRIVE_TO_LINE, TURN_RIGHT, TURN_LEFT, FOLLOW_LINE, ALIGN_BACK };
+enum Action { DRIVE_TO_LINE, TURN_RIGHT, TURN_LEFT, FOLLOW_LINE, ALIGN_BACK, FOLLOW_HOME, STOP };
 const Action SEQUENCE[] = {
   DRIVE_TO_LINE, TURN_RIGHT, FOLLOW_LINE, TURN_RIGHT, ALIGN_BACK,
   DRIVE_TO_LINE, TURN_LEFT,  FOLLOW_LINE, TURN_LEFT,  ALIGN_BACK
 };
 const uint8_t SEQ_LEN = sizeof(SEQUENCE) / sizeof(SEQUENCE[0]);
 uint8_t seqIndex = 0;
+
+// Used instead of SEQUENCE once all balls are collected: turn left at the tape on the
+// start side, follow it to the home line (a black line across the end of it), then stop.
+const Action HOME_SEQUENCE[] = { TURN_RIGHT, FOLLOW_HOME, STOP };
+const uint8_t HOME_LEN = sizeof(HOME_SEQUENCE) / sizeof(HOME_SEQUENCE[0]);
+uint8_t homeIndex = 0;
+
+// ---------- Collecting balls / going home ----------
+const uint8_t TOTAL_BALLS = 4;        // how many balls there are to collect (set this to your number!)
+uint8_t ballsCollected = 0;
+bool goingHome = false;               // true once all balls are in and we've left the pattern
+const long HOME_ARM_COUNTS     = 300;   // after turning, ignore the home line for this long
+const long HOME_ADVANCE_COUNTS = 300;   // roll forward after seeing the home line so the wheels are on it
+const long HOME_MAX_COUNTS     = 3000;  // stop anyway if no home line is found by now (tune)
 float targetHeading = 0;             // ideal direction of the current lane (absolute, degrees)
 long segStart = 0;                   // encoder average at the start of the current action
 bool lineSeen = false;
+
+uint32_t lastPrint = 0;
 
 void resetPID();                     // defined further down
 void resetPIDTo(float sp);
@@ -217,7 +233,7 @@ void driveStraight(int baseSpeed) {
   bool forwards = baseSpeed > 0;
   Input = heading;
   if (myPID.Compute()) {
-    double error = heading - Setpoint;
+    double error = heading - Setpoint;WHITE_THRESHOLD;
     double correction = Output;
 
     long dL = distLeft - lastDistLeft;
@@ -264,8 +280,13 @@ void followLine(bool leftDark, bool rightDark) {
   driveStraight(BASE_SPEED);
 }
 
+// The action we are on: from the normal pattern, or from the way home.
+uint8_t currentAction() {
+  return goingHome ? HOME_SEQUENCE[homeIndex] : SEQUENCE[seqIndex];
+}
+
 void startAction() {
-  Action a = SEQUENCE[seqIndex];
+  uint8_t a = currentAction();
   if (a == TURN_RIGHT) targetHeading -= 90;    // absolute heading, so turn errors never add up
   if (a == TURN_LEFT)  targetHeading += 90;
   Setpoint = targetHeading;
@@ -277,7 +298,18 @@ void startAction() {
 }
 
 void nextAction() {
-  seqIndex = (seqIndex + 1) % SEQ_LEN;
+  if (goingHome) {
+    if (homeIndex < HOME_LEN - 1) homeIndex++;
+  } else {
+    seqIndex = (seqIndex + 1) % SEQ_LEN;
+    // All balls collected: leave the pattern at the next left turn
+    // (the tape on the side we started from) and head home instead
+    if (ballsCollected >= TOTAL_BALLS && SEQUENCE[seqIndex] == TURN_LEFT) {
+      goingHome = true;
+      homeIndex = 0;
+      Serial.println(F("ALL BALLS COLLECTED - HEADING HOME"));
+    }
+  }
   startAction();
 }
 
@@ -443,7 +475,16 @@ bool handleProx() {
         resetPIDTo(approachHeading);
         resyncEncoders();
         proxState = PROX_BACKING;
-        Serial.print(F("REACHED WHITE - BACKING "));
+        if (white) {
+          ballsCollected++;                      // pushed it all the way to the white: one more collected
+          Serial.print(F("BALL "));
+          Serial.print(ballsCollected);
+          Serial.print('/');
+          Serial.println(TOTAL_BALLS);
+        } else {
+          Serial.println(F("NO WHITE FOUND - NOT COUNTED"));
+        }
+        Serial.print(F("BACKING "));
         Serial.print(driven);
         Serial.println(F(" counts"));
       } else {
@@ -546,12 +587,12 @@ void loop() {
   if (handleProx()) return;       // object sequence running, but the gyro keeps integrating
 
   lineSensors.read(lineSensorValues, QTR_EMITTERS_ON);
-  bool leftDark   = lineSensorValues[0] > LINE_THRESHOLD;
-  bool middleDark = lineSensorValues[1] > LINE_THRESHOLD;
-  bool rightDark  = lineSensorValues[2] > LINE_THRESHOLD;
+  bool leftDark   = lineSensorValues[0] > LINE_THRESHOLD[0];
+  bool middleDark = lineSensorValues[1] > LINE_THRESHOLD[1];
+  bool rightDark  = lineSensorValues[2] > LINE_THRESHOLD[2];
   long travelled  = avgDist() - segStart;
 
-  switch (SEQUENCE[seqIndex]) {
+  switch (currentAction()) {
     case DRIVE_TO_LINE:
       proxCheck = true;
       driveStraight(BASE_SPEED);
@@ -583,6 +624,28 @@ void loop() {
     
     case ALIGN_BACK:
       alignBack(leftDark, middleDark, rightDark, travelled);
+      break;
+
+    // Follow the tape to the home line: a black line across the end of it makes all
+    // three sensors dark at once.
+    case FOLLOW_HOME:
+      proxCheck = false;
+      followLine(leftDark, rightDark);
+      if (!lineSeen) {
+        if (travelled > HOME_ARM_COUNTS && leftDark && middleDark && rightDark) {
+          lineSeen = true;
+          segStart = avgDist();              // measure the advance from here
+        } else if (travelled >= HOME_MAX_COUNTS) {
+          nextAction();                      // no home line found, stop anyway
+        }
+      } else if (travelled >= HOME_ADVANCE_COUNTS) {
+        nextAction();
+      }
+      break;
+
+    case STOP:
+      motors.setSpeeds(0, 0);
+      ledGreen(1);                           // home, done
       break;
   }
 }
