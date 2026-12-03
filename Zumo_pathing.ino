@@ -1,21 +1,44 @@
+// ===========================================================================
+//  Zumo 32U4 - field-sweeping ball collector
+// ===========================================================================
+//  What the robot does:
+//    1. Drives across a field in a "lawnmower" pattern (lane up, step over, lane back),
+//       using the gyro to hold a straight heading and tape lines on the floor as guides.
+//    2. While driving, the side proximity sensors watch for objects (balls).
+//       When one is seen, the robot turns to face it, pushes it forwards until it
+//       reaches the white border, backs up to where it started and carries on.
+//    3. Once TOTAL_BALLS balls have been pushed to the white, it leaves the
+//       pattern, follows the tape to the home line and stops.
+//
+//  Main building blocks (in the order they appear below):
+//    - Settings / constants          (all the numbers you can tune)
+//    - Gyro + encoder helpers        (heading and distance tracking)
+//    - Driving helpers               (driveStraight = gyro PID, followLine = small nudges)
+//    - Pattern logic                 (SEQUENCE, currentAction, nextAction, ...)
+//    - Square-up routine             (alignBack)
+//    - Object handling               (handleProx state machine)
+//    - setup() and loop()
+// ===========================================================================
+
 #include <Wire.h>
 #include <Zumo32U4.h>
-#include <PID_v1.h>
+#include <PID_v1.h>          // PID library, used to keep the robot on its target heading
 
+// ---------- Zumo hardware objects ----------
 Zumo32U4Motors motors;
-Zumo32U4IMU imu;
-Zumo32U4Encoders encoders;
+Zumo32U4IMU imu;                       // gyro, used for heading
+Zumo32U4Encoders encoders;             // wheel encoders, used for distance
 Zumo32U4LineSensors lineSensors;
 Zumo32U4ButtonA buttonA;
 Zumo32U4ProximitySensors proxSensors;
 
 const bool DEBUG = false;            // true = motors stay off, roll the wheels by hand to calibrate
-const bool PROX_DEBUG = false;
+const bool PROX_DEBUG = false;       // true = print proximity sensor readings to the Serial Monitor
 
 
 // ---------- Line sensors: 0 = far left, 1 = middle, 2 = far right ----------
 #define NUM_SENSORS 3
-uint16_t lineSensorValues[NUM_SENSORS];
+uint16_t lineSensorValues[NUM_SENSORS];   // latest raw readings, filled by lineSensors.read()
 // Readings (left / middle / right) from the white -> floor -> black roll-over log:
 //   white  ~ 72-80  / 72-80   / 140-148
 //   floor  ~ 212-316 / 96-196 / 212-340
@@ -46,25 +69,26 @@ const long     APPROACH_MAX_COUNTS = 2000;  // stop going forwards after this ma
 const uint32_t PROX_SETTLE_MS      = 300;   // stand still this long before re-checking for more objects
 const uint8_t  MAX_OBJECT_CYCLES   = 5;     // max objects handled in a row, so it can never loop forever
 
+// The object-handling state machine (see handleProx() for what each state does)
 enum ProxState { PROX_IDLE, PROX_FACING, PROX_APPROACHING, PROX_BACKING, PROX_RETURNING, PROX_CHECKING };
 ProxState proxState = PROX_IDLE;
 int faceDir = 0;                         // +1 = object on the left, -1 = on the right
 bool faceFailed = false;                 // true if the object was never found while turning
-uint32_t faceStartMs = 0;
+uint32_t faceStartMs = 0;                // when the turn towards the object began (for the timeout)
 float faceStartHeading = 0;              // heading when the turn towards the object began
-uint32_t settleUntil = 0;
+uint32_t settleUntil = 0;                // time when the robot has stood still long enough to re-check
 float approachHeading = 0;               // heading held while driving to the object and back
 long approachStart = 0;                  // encoder average where the drive to the object began
-uint8_t objectCycles = 0;
-uint32_t proxIgnoreUntil = 0;
+uint8_t objectCycles = 0;                // how many objects have been handled in a row
+uint32_t proxIgnoreUntil = 0;            // don't trigger on objects before this time (cooldown)
 bool proxArmed = true;                   // after a stubborn object, the sides must clear before triggering again
-bool proxCheck = true;
-uint32_t lastProxPrint = 0;
+bool proxCheck = true;                   // true = object detection is on (only while driving to the line)
+uint32_t lastProxPrint = 0;              // rate limiter for the PROX_DEBUG printing
 
 // ---------- Speeds ----------
-const int BASE_SPEED = 120;          // 0-400
-const int TURN_SPEED = 100;
-const int MAX_CORRECTION = 100;
+const int BASE_SPEED = 120;          // 0-400, normal driving speed
+const int TURN_SPEED = 100;          // speed of the wheels when turning on the spot
+const int MAX_CORRECTION = 100;      // largest speed difference the PID may add/subtract
 
 // ---------- Pattern distances, in encoder counts (tune these) ----------
 const long ARM_COUNTS     = 300;     // after a turn, ignore the line for this long
@@ -75,36 +99,38 @@ const long FOLLOW_COUNTS  =  1105;     // how far to follow the line before turn
 const float TURN_LEAD = 5.0;         // stop turning this many degrees early (coasting)
 
 // ---------- Line following (small nudges of the target heading) ----------
+// The robot does not steer directly off the sensors. Instead, a side sensor that sees tape
+// slowly rotates the PID's Setpoint a few degrees towards the tape, and the gyro PID does the steering.
 const float NUDGE_RATE = 30.0;       // deg/s the target heading rotates while a side sensor sees the tape
 const float MAX_NUDGE  = 6.0;        // never aim more than this far from the lane direction
-uint32_t lastFollowMicros = 0;
+uint32_t lastFollowMicros = 0;       // time of the previous followLine() call, to get dt
 
 // ---------- Gyro / PID ----------
 const float HEADING_LIMIT = 3.0;     // degrees before forced correction
-const int FORCED_CORRECTION = 60;
+const int FORCED_CORRECTION = 60;    // minimum correction used once the heading error exceeds HEADING_LIMIT
 
 const float GYRO_SCALE = 0.07;       // deg/s per raw unit at 2000 dps
-float gyroOffset = 0;
+float gyroOffset = 0;                // average gyro reading while standing still (drift to subtract)
 float heading = 0;                   // positive = turned left
-uint32_t lastMicros = 0;
+uint32_t lastMicros = 0;             // time of the previous gyro reading, to get dt
 
-double Setpoint = 0, Input = 0, Output = 0;
+double Setpoint = 0, Input = 0, Output = 0;   // PID: wanted heading, measured heading, correction out
 double Kp = 20, Ki = 1.0, Kd = 1.0;
 PID myPID(&Input, &Output, &Setpoint, Kp, Ki, Kd, DIRECT);
 
 // ---------- Encoders ----------
 long distLeft = 0, distRight = 0;    // running totals, counts
-long lastDistLeft = 0, lastDistRight = 0;
+long lastDistLeft = 0, lastDistRight = 0;   // totals at the last trim update (to get the change since then)
 float trim = 0;                      // learned left/right motor mismatch
 const float KTRIM = 0.2;             // how fast the trim learns
-const float TRIM_MAX = 30;
+const float TRIM_MAX = 30;           // trim is never allowed to grow beyond +/- this
 
 // ---------- Squaring up against the tape border ----------
 const int   ALIGN_SPEED      = 100;    // wheel speed while squaring up, keep it slow
 const long  ALIGN_MAX_COUNTS = 1000;   // per wheel (~4 cm): give up on that side if its edge isn't found within this
 const uint8_t ALIGN_CONFIRM  = 2;     // a sensor must see the edge this many samples in a row
 
-bool alignInit = false;
+bool alignInit = false;              // false = alignBack() has not yet recorded its starting state
 bool alignStartDark[2];              // [0] = left sensor, [1] = right sensor: was it on the tape when we began?
 bool alignDone[2];                   // this side is finished (edge found, or gave up)
 bool alignFound[2];                  // this side really found the edge
@@ -112,82 +138,105 @@ uint8_t alignSeen[2];                // samples in a row that the edge has been 
 long alignStartDist[2];              // wheel encoder totals when we began
 
 // ---------- The pattern ----------
+// Every step of the route is one of these actions.
+//   DRIVE_TO_LINE  drive straight until the tape is reached
+//   TURN_RIGHT     turn 90 degrees right (gyro)
+//   TURN_LEFT      turn 90 degrees left (gyro)
+//   FOLLOW_LINE    follow the tape for FOLLOW_COUNTS (the step over to the next lane)
+//   ALIGN_BACK     square up against the tape edge with the two side sensors
+//   FOLLOW_HOME    follow the tape until the home line is reached
+//   STOP           finished
 enum Action { DRIVE_TO_LINE, TURN_RIGHT, TURN_LEFT,  FOLLOW_LINE,  ALIGN_BACK,  FOLLOW_HOME,  STOP };
 
+// One full "S" of the pattern: a lane, a step to the right, then a lane and a step to the left.
+// When the end of the list is reached it wraps around to the start (see nextAction()).
 const Action SEQUENCE[] = {
   DRIVE_TO_LINE, ALIGN_BACK, TURN_RIGHT,  FOLLOW_LINE, TURN_RIGHT,  ALIGN_BACK,
   DRIVE_TO_LINE, ALIGN_BACK, TURN_LEFT, FOLLOW_LINE, TURN_LEFT, ALIGN_BACK
 };
 
 const uint8_t SEQ_LEN = sizeof(SEQUENCE) / sizeof(SEQUENCE[0]);
-uint8_t seqIndex = 0;
+uint8_t seqIndex = 0;                // which entry of SEQUENCE we are on
 
-bool reverseRun = false;
-bool reversing = false;
+bool reverseRun = false;             // true = pattern is mirrored (left/right swapped) after hitting the end border
+bool reversing = false;              // true while the robot is doing its 180 degree turn at the end border
 
-uint8_t reverseReturnIndex = 0;
+uint8_t reverseReturnIndex = 0;      // SEQUENCE entry to continue from after the 180 degree turn
 
 
-// Used instead of SEQUENCE once all balls are collected: turn left at the tape on the
+// Used instead of SEQUENCE once all balls are collected: turn right at the tape on the
 // start side, follow it to the home line (a black line across the end of it), then stop.
+// (Note: the old comment here said "turn left"; the actual first action is TURN_RIGHT.)
 const Action HOME_SEQUENCE[] = { TURN_RIGHT, FOLLOW_HOME, STOP };
 const uint8_t HOME_LEN = sizeof(HOME_SEQUENCE) / sizeof(HOME_SEQUENCE[0]);
-uint8_t homeIndex = 0;
+uint8_t homeIndex = 0;               // which entry of HOME_SEQUENCE we are on
 
 // ---------- Collecting balls / going home ----------
-const uint8_t TOTAL_BALLS = 5;        // how many balls there are to collect (set this to your number!)
+const uint8_t TOTAL_BALLS = 4;        // how many balls there are to collect (set this to your number!)
 uint8_t ballsCollected = 0;
 bool goingHome = false;               // true once all balls are in and we've left the pattern
 const long HOME_ARM_COUNTS     = 300;   // after turning, ignore the home line for this long
 const long HOME_ADVANCE_COUNTS = 300;   // roll forward after seeing the home line so the wheels are on it
-const long HOME_MAX_COUNTS     = 3000;  // stop anyway if no home line is found by now (tune)
+const long HOME_MAX_COUNTS     = 5000;  // stop anyway if no home line is found by now (tune)
 float targetHeading = 0;             // ideal direction of the current lane (absolute, degrees)
 long segStart = 0;                   // encoder average at the start of the current action
-bool lineSeen = false;
+bool lineSeen = false;               // true once the line has been seen in the current action
 
+// Forward declarations (these are used above their definition)
 void resetPID();                     // defined further down
 void resetPIDTo(float sp);
 
 // ---------------------------------------------------------------------------
+//  Gyro and encoder helpers
+// ---------------------------------------------------------------------------
 
+// Measures how much the gyro reads while standing still, so that value can be
+// subtracted later. The robot must not be moved while the yellow LED is on.
 void calibrateGyro() {
   ledYellow(1);
   long total = 0;
   for (uint16_t i = 0; i < 1024; i++) {
-    while (!imu.gyroDataReady()) {}
+    while (!imu.gyroDataReady()) {}      // wait for a fresh sample
     imu.readGyro();
     total += imu.g.z;
   }
-  gyroOffset = total / 1024.0;
+  gyroOffset = total / 1024.0;           // average = the gyro's resting offset
   ledYellow(0);
 }
 
+// Integrates the gyro's turn rate over time to keep `heading` (degrees) up to date.
+// Must be called as often as possible, otherwise turning is missed.
 void updateHeading() {
   if (!imu.gyroDataReady()) return;
   imu.readGyro();
 
   uint32_t now = micros();
-  float dt = (now - lastMicros) / 1000000.0;
+  float dt = (now - lastMicros) / 1000000.0;   // seconds since the last reading
   lastMicros = now;
 
-  float rate = (imu.g.z - gyroOffset) * GYRO_SCALE;
-  heading += rate * dt;
+  float rate = (imu.g.z - gyroOffset) * GYRO_SCALE;   // degrees per second
+  heading += rate * dt;                                // degrees turned since last time
 }
 
+// Adds the encoder counts since the last call to the running wheel totals.
 void updateEncoders() {
   distLeft  += encoders.getCountsAndResetLeft();
   distRight += encoders.getCountsAndResetRight();
 }
 
+// Average distance of both wheels = how far the robot has driven (counts).
 long avgDist() {
   return (distLeft + distRight) / 2;
 }
 
+// Marks "now" as the starting point for the next trim calculation in driveStraight().
 void resyncEncoders() {
   lastDistLeft = distLeft;
   lastDistRight = distRight;
 }
 
+// Difference a - b between two angles, wrapped into the range (-180, 180].
+// Needed so that e.g. 179 and -179 degrees are seen as 2 degrees apart, not 358.
 float angleError(float a, float b)
 {
     float e = a - b;
@@ -198,13 +247,19 @@ float angleError(float a, float b)
     return e;
 }
 
+// ---------------------------------------------------------------------------
+//  Object detection and driving
+// ---------------------------------------------------------------------------
+
 // Reads the side sensors. Returns true if one of them sees an object, and sets
 // faceDir to the side with the stronger reading (+1 = left, -1 = right).
 bool sideObjectSeen() {
   proxSensors.read();
+  // Each side is the sum of its reading with the left LEDs and with the right LEDs
   int leftSide  = proxSensors.countsLeftWithLeftLeds()  + proxSensors.countsLeftWithRightLeds();
   int rightSide = proxSensors.countsRightWithLeftLeds() + proxSensors.countsRightWithRightLeds();
 
+  // Optional live printout (max 10 times per second)
   if (PROX_DEBUG && millis() - lastProxPrint >= 100) {
     lastProxPrint = millis();
     int frontSum = proxSensors.countsFrontWithLeftLeds() + proxSensors.countsFrontWithRightLeds();
@@ -220,6 +275,7 @@ bool sideObjectSeen() {
   return false;
 }
 
+// Starts the "turn to face the object" step of the object sequence.
 void startFacing() {
   faceStartMs = millis();
   faceStartHeading = heading;
@@ -233,8 +289,8 @@ void startFacing() {
 // Called while driving. If a side sensor sees an object, the object sequence
 // starts (handled in handleProx()).
 void updateProx() {
-  if (proxState != PROX_IDLE) return;
-  if (millis() < proxIgnoreUntil) return;
+  if (proxState != PROX_IDLE) return;          // already busy with an object
+  if (millis() < proxIgnoreUntil) return;      // still in the cooldown after a stubborn object
 
   bool seen = sideObjectSeen();
 
@@ -245,7 +301,7 @@ void updateProx() {
   }
 
   if (seen) {
-    objectCycles = 1;
+    objectCycles = 1;                          // this is the first object of a possible series
     startFacing();
   }
 }
@@ -253,13 +309,15 @@ void updateProx() {
 // Gyro PID holds Setpoint. The encoders learn the motors' built-in left/right
 // mismatch (trim) while the robot is going straight, so the PID has less to fix.
 // baseSpeed is negative when driving backwards.
+// Call this every loop() while driving; it only updates the motors when the PID has a new result.
 void driveStraight(int baseSpeed) {
   bool forwards = baseSpeed > 0;
   Input = heading;
-  if (myPID.Compute()) {
-    double error = heading - Setpoint;
+  if (myPID.Compute()) {                       // true when a new PID sample is ready (every 20 ms)
+    double error = heading - Setpoint;         // positive = pointing too far left
     double correction = Output;
 
+    // How far each wheel travelled since the last update
     long dL = distLeft - lastDistLeft;
     long dR = distRight - lastDistRight;
     resyncEncoders();
@@ -269,16 +327,20 @@ void driveStraight(int baseSpeed) {
     }
     correction += forwards ? trim : -trim; // the mismatch works the other way round in reverse
 
+    // If the heading is badly off, make sure the correction is at least FORCED_CORRECTION
+    // in the right direction (the PID alone can be too gentle).
     if (fabs(error) > HEADING_LIMIT) {
       if (error > 0) correction = min(correction, (double)-FORCED_CORRECTION);
       else           correction = max(correction, (double)FORCED_CORRECTION);
     }
 
+    // Positive correction = slow the left wheel / speed up the right = steer left
     int left  = constrain(baseSpeed - (int)correction, -400, 400);
     int right = constrain(baseSpeed + (int)correction, -400, 400);
     motors.setSpeeds(left, right);
   }
 
+  // Only look for objects while driving forwards, and only when proxCheck is on
   if (proxCheck == true && forwards) {
     updateProx();
   }
@@ -291,7 +353,7 @@ void followLine(bool leftDark, bool rightDark) {
   uint32_t now = micros();
   float dt = (now - lastFollowMicros) / 1000000.0;
   lastFollowMicros = now;
-  if (dt > 0.05) dt = 0.05;
+  if (dt > 0.05) dt = 0.05;            // ignore long gaps (e.g. after a pause) so the nudge can't jump
 
   int dir = 0;
   if (leftDark && !rightDark)      dir = +1;   // steer left
@@ -299,12 +361,18 @@ void followLine(bool leftDark, bool rightDark) {
 
   if (dir != 0) {
     Setpoint += dir * NUDGE_RATE * dt;
+    // Never drift more than MAX_NUDGE away from the lane direction
     Setpoint = constrain(Setpoint, targetHeading - MAX_NUDGE, targetHeading + MAX_NUDGE);
   }
   driveStraight(BASE_SPEED);
 }
 
+// ---------------------------------------------------------------------------
+//  Pattern logic
+// ---------------------------------------------------------------------------
+
 // The action we are on: from the normal pattern, or from the way home.
+// When the pattern is reversed (after hitting the end border) left and right turns are swapped.
 uint8_t currentAction()
 {
   if (goingHome)
@@ -321,43 +389,50 @@ uint8_t currentAction()
   return a;
 }
 
+// The end-of-field border is a black line across the lane: all three sensors dark at once.
 bool endBorderSeen(bool leftDark, bool middleDark, bool rightDark)
 {
   return leftDark && middleDark && rightDark;
 }
 
+// Called when the end border is found: turn the robot around 180 degrees and run the
+// pattern mirrored, so it sweeps back over the field the other way.
 void reversePattern()
 {
   motors.setSpeeds(0, 0);
 
-  reverseReturnIndex = seqIndex;
+  reverseReturnIndex = seqIndex;       // continue from the same step once turned around
 
   Serial.print(F("REVERSING FROM SEQ "));
   Serial.println(seqIndex);
 
-  reverseRun = !reverseRun;
+  reverseRun = !reverseRun;            // mirror the pattern (or un-mirror it)
 
-  targetHeading += 180.0;
+  targetHeading += 180.0;              // new lane direction is the opposite one
 
+  // Keep the heading within (-180, 180]
   while (targetHeading > 180.0) targetHeading -= 360.0;
   while (targetHeading <= -180.0) targetHeading += 360.0;
 
-  reversing = true;
+  reversing = true;                    // loop() now does the 180 degree turn
 
   Serial.println(F("END BORDER DETECTED - REVERSING"));
 }
 
+// Sets everything up for the action that is now current: new target heading
+// (for turns), fresh distance reference and cleared flags.
 void startAction() {
   uint8_t a = currentAction();
   if (a == TURN_RIGHT) targetHeading -= 90;    // absolute heading, so turn errors never add up
   if (a == TURN_LEFT)  targetHeading += 90;
   Setpoint = targetHeading;
-  segStart = avgDist();
+  segStart = avgDist();            // distances in this action are measured from here
   lineSeen = false;
   resyncEncoders();
   lastFollowMicros = micros();
-  alignInit = false;
+  alignInit = false;               // let alignBack() record its starting state again
 
+  // Status printout for debugging
   Serial.print(F("seq="));
   Serial.print(seqIndex);
 
@@ -371,11 +446,12 @@ void startAction() {
   Serial.println(targetHeading);
 }
 
+// Moves on to the next action in the pattern (or in the way home).
 void nextAction() {
   if (goingHome) {
-    if (homeIndex < HOME_LEN - 1) homeIndex++;
+    if (homeIndex < HOME_LEN - 1) homeIndex++;   // stays on the last entry (STOP)
   } else {
-    seqIndex = (seqIndex + 1) % SEQ_LEN;
+    seqIndex = (seqIndex + 1) % SEQ_LEN;         // wrap around at the end of SEQUENCE
     // All balls collected: leave the pattern at the next left turn
     // (the tape on the side we started from) and head home instead
     if (ballsCollected >= TOTAL_BALLS && SEQUENCE[seqIndex] == TURN_LEFT) {
@@ -387,17 +463,21 @@ void nextAction() {
   startAction();
 }
 
+// Restarts the PID with a new wanted heading and clears its old state,
+// so there is no leftover "wind-up" from before.
 void resetPIDTo(float sp) {
   Setpoint = sp;
   Output = 0;
-  myPID.SetMode(MANUAL);
+  myPID.SetMode(MANUAL);       // switching off and on again resets the PID's internal sums
   myPID.SetMode(AUTOMATIC);
 }
 
+// Same, but aims at the current lane direction.
 void resetPID() {
   resetPIDTo(targetHeading);
 }
 
+// A turn is done: reset the PID to the new heading and go on.
 void finishTurn() {
   resetPID();
   nextAction();
@@ -423,6 +503,7 @@ void calibrationMode() {
       distRight = 0;
     }
 
+    // Print five times per second: encoder counts, then the three line sensor values
     if (millis() - lastPrint >= 200) {
       lastPrint = millis();
       lineSensors.read(lineSensorValues, QTR_EMITTERS_ON);
@@ -438,6 +519,10 @@ void calibrationMode() {
   }
 }
 
+// ---------------------------------------------------------------------------
+//  Squaring up against the tape
+// ---------------------------------------------------------------------------
+
 // Square the robot up to the FRONT edge of the tape (the edge you meet first when backing up
 // towards it), using the two side sensors, each driving its own wheel.
 //   - a sensor that starts on the floor (in front of the tape): its wheel goes BACK until the sensor sees tape
@@ -446,9 +531,10 @@ void calibrationMode() {
 // on each side of the tape. The middle sensor isn't needed: if both sides are on the edge, it is square.
 // The gyro heading is only reset if the edge was really found on both sides and the result is plausible.
 void alignBack(bool leftDark, bool rightDark) {
-  bool dark[2] = { leftDark, rightDark };
+  bool dark[2] = { leftDark, rightDark };        // index 0 = left side, 1 = right side
   long dist[2] = { distLeft, distRight };
 
+  // First call in this action: remember where each side started
   if (!alignInit) {
     for (uint8_t i = 0; i < 2; i++) {
       alignStartDark[i] = dark[i];
@@ -460,15 +546,16 @@ void alignBack(bool leftDark, bool rightDark) {
     alignInit = true;
   }
 
-  int speed[2] = { 0, 0 };
+  int speed[2] = { 0, 0 };                       // wheel speeds to use this round
 
   for (uint8_t i = 0; i < 2; i++) {
-    if (alignDone[i]) continue;
+    if (alignDone[i]) continue;                  // this wheel is finished, keep it stopped
 
     bool atEdge = (dark[i] != alignStartDark[i]);  // state flipped = reached the front edge
-    alignSeen[i] = atEdge ? alignSeen[i] + 1 : 0;
+    alignSeen[i] = atEdge ? alignSeen[i] + 1 : 0;  // must be seen several samples in a row (filters noise)
 
     if (alignSeen[i] >= ALIGN_CONFIRM) {
+      // Edge confirmed on this side
       alignDone[i] = true;
       alignFound[i] = true;
 
@@ -481,23 +568,25 @@ void alignBack(bool leftDark, bool rightDark) {
       alignDone[i] = true;  // never found it, stop this wheel
     }
     else {
+      // Keep moving: forward if we started on the tape, backward if we started on the floor
       speed[i] = alignStartDark[i] ? ALIGN_SPEED : -ALIGN_SPEED;
     }
   }
 
+  // Both sides finished (found or given up)
   if (alignDone[0] && alignDone[1]) {
 
     motors.setSpeeds(0, 0);
 
     if (alignFound[0] && alignFound[1]) {
 
-      float fix = heading - targetHeading;
+      float fix = heading - targetHeading;       // how much the gyro had drifted
 
       Serial.print(F("ALIGN CORRECTING "));
       Serial.println(fix);
 
       // Tape is the ground truth.
-      heading = targetHeading;
+      heading = targetHeading;                   // wipe out any accumulated gyro drift
     }
     else {
       Serial.println(F("ALIGN FAILED - keeping gyro heading"));
@@ -505,7 +594,7 @@ void alignBack(bool leftDark, bool rightDark) {
 
     resetPID();
 
-    // Optional advance after alignment
+    // Optional advance after alignment: drive forward a short, fixed distance (blocking loop)
     long start = avgDist();
 
     while (avgDist() - start < 200) {
@@ -523,6 +612,10 @@ void alignBack(bool leftDark, bool rightDark) {
   motors.setSpeeds(speed[0], speed[1]);
 }
 
+// ---------------------------------------------------------------------------
+//  Object handling
+// ---------------------------------------------------------------------------
+
 // Hands control back to the normal pattern.
 // objectStillThere = true if something is still beside us (don't retrigger on it at once).
 void endProx(bool objectStillThere) {
@@ -531,7 +624,7 @@ void endProx(bool objectStillThere) {
   resetPID();                                    // Setpoint = lane direction again
   resyncEncoders();                              // don't let the manoeuvre count as trim data
   lastFollowMicros = micros();
-  proxArmed = !objectStillThere;
+  proxArmed = !objectStillThere;                 // if it is still there, wait for the sides to clear
   proxIgnoreUntil = objectStillThere ? millis() + PROX_COOLDOWN_MS : 0;
   proxState = PROX_IDLE;
 }
@@ -548,6 +641,7 @@ bool handleProx() {
   if (proxState == PROX_IDLE) return false;
 
   switch (proxState) {
+    // ---- Turn on the spot until the front sensor sees the object straight ahead ----
     case PROX_FACING: {
       proxSensors.read();
       int fl = proxSensors.countsFrontWithLeftLeds();
@@ -570,6 +664,7 @@ bool handleProx() {
       }
 
       if (facing) {
+        // Lock onto this direction and start driving towards the object
         motors.setSpeeds(0, 0);
         approachHeading = heading;               // drive straight along the way we are facing
         resetPIDTo(approachHeading);
@@ -578,6 +673,7 @@ bool handleProx() {
         proxState = PROX_APPROACHING;
         Serial.println(F("FACING OBJECT - DRIVING TO IT"));
       } else if (timedOut || tooFar) {
+        // Lost it: give up and turn back to the lane direction
         motors.setSpeeds(0, 0);
         faceFailed = true;
         proxState = PROX_RETURNING;
@@ -589,6 +685,7 @@ bool handleProx() {
       break;
     }
 
+    // ---- Push the object forwards until the white border is reached ----
     case PROX_APPROACHING: {
       lineSensors.read(lineSensorValues, QTR_EMITTERS_ON);
       long driven = avgDist() - approachStart;   // encoder steps counted so far
@@ -598,6 +695,7 @@ bool handleProx() {
       bool white = WHITE_NEEDS_ALL ? (w0 && w1 && w2) : (w0 || w1 || w2);
 
       if (white || driven >= APPROACH_MAX_COUNTS) {
+        // Reached the white (or drove as far as allowed): stop and head back
         motors.setSpeeds(0, 0);
         resetPIDTo(approachHeading);
         resyncEncoders();
@@ -620,6 +718,7 @@ bool handleProx() {
       break;
     }
 
+    // ---- Reverse back to where the drive to the object began ----
     case PROX_BACKING:
       if (avgDist() - approachStart <= 0) {      // back where the drive began
         motors.setSpeeds(0, 0);
@@ -629,6 +728,7 @@ bool handleProx() {
       }
       break;
 
+    // ---- Turn back to the lane direction ----
     case PROX_RETURNING: {
       float err = heading - targetHeading;       // positive = turned too far left
       if (err > RETURN_TOLERANCE) {
@@ -636,6 +736,7 @@ bool handleProx() {
       } else if (err < -RETURN_TOLERANCE) {
         motors.setSpeeds(-FACE_TURN_SPEED, FACE_TURN_SPEED);    // turn left
       } else {
+        // Back on the lane direction
         motors.setSpeeds(0, 0);
         if (faceFailed) {
           endProx(true);                         // never found it, don't try again on the same thing
@@ -648,6 +749,7 @@ bool handleProx() {
       break;
     }
 
+    // ---- Stand still briefly, then look for another object ----
     case PROX_CHECKING: {
       motors.setSpeeds(0, 0);
       if ((int32_t)(millis() - settleUntil) < 0) break;   // let the robot settle first
@@ -670,10 +772,15 @@ bool handleProx() {
   return true;
 }
 
+// ---------------------------------------------------------------------------
+//  Arduino entry points
+// ---------------------------------------------------------------------------
+
 void setup() {
   Serial.begin(9600);
   Wire.begin();
 
+  // Start the gyro; if it fails, light the red LED and halt
   if (!imu.init()) {
     ledRed(1);
     while (true) {}
@@ -681,24 +788,28 @@ void setup() {
   imu.enableDefault();
   imu.configureForTurnSensing();
 
+  // Use the three line sensors on the front: DOWN1 (left), DOWN3 (middle), DOWN5 (right)
   uint8_t linePins[] = { SENSOR_DOWN1, SENSOR_DOWN3, SENSOR_DOWN5 };
   lineSensors.init(linePins, NUM_SENSORS);
 
+  // Brightness levels the proximity sensors step through when measuring
   uint16_t levels[] = { 4, 15, 32, 55, 85, 120, 170, 230 };
   proxSensors.setBrightnessLevels(levels, 8);
 
-  proxSensors.initThreeSensors();
+  proxSensors.initThreeSensors();   // front + left + right proximity sensors
 
   if (DEBUG) calibrationMode();   // never returns, the motors stay off
 
+  // PID setup: output limited to +/- MAX_CORRECTION, recalculated every 20 ms
   myPID.SetOutputLimits(-MAX_CORRECTION, MAX_CORRECTION);
   myPID.SetSampleTime(20);
   myPID.SetMode(AUTOMATIC);
 
   calibrateGyro();             // keep the robot still
-  buttonA.waitForButton();
+  buttonA.waitForButton();     // place the robot on the start spot, then press A
   delay(1000);
 
+  // Start state: facing "forward" = heading 0
   heading = 0;
   targetHeading = 0;
   lastMicros = micros();
@@ -709,16 +820,19 @@ void setup() {
 }
 
 void loop() {
+  // These two must run every loop so heading and distance are always up to date
   updateHeading();
   updateEncoders();
   if (handleProx()) return;       // object sequence running, but the gyro keeps integrating
 
+  // ---- 180 degree turn after hitting the end border ----
   if (reversing)
   {
       float error = angleError(heading, targetHeading);
 
       if (fabs(error) <= TURN_LEAD)
       {
+          // Turned (almost) all the way round: stop and resume the pattern
           motors.setSpeeds(0, 0);
 
           reversing = false;
@@ -742,23 +856,27 @@ void loop() {
       }
       else
       {
-          motors.setSpeeds(TURN_SPEED, -TURN_SPEED);
+          motors.setSpeeds(TURN_SPEED, -TURN_SPEED);   // keep turning (right) on the spot
       }
 
       return;
   }
 
+  // ---- Read the line sensors once per loop and work out what they see ----
   lineSensors.read(lineSensorValues, QTR_EMITTERS_ON);
   bool leftDark   = lineSensorValues[0] > LINE_THRESHOLD[0];
   bool middleDark = lineSensorValues[1] > LINE_THRESHOLD[1];
   bool rightDark  = lineSensorValues[2] > LINE_THRESHOLD[2];
-  long travelled  = avgDist() - segStart;
+  long travelled  = avgDist() - segStart;   // counts driven since the current action began
 
+  // ---- Do whatever the current action says ----
   switch (currentAction()) {
+    // Drive straight until the tape is found, then roll a bit further so the wheels are over it
     case DRIVE_TO_LINE:
-      proxCheck = true;
+      proxCheck = true;                    // objects are only looked for in this action
       driveStraight(BASE_SPEED);
       if (!lineSeen) {
+        // ignore the line for the first ARM_COUNTS so the old line behind us isn't picked up
         if (travelled > ARM_COUNTS && (leftDark || middleDark || rightDark)) {
           lineSeen = true;
           segStart = avgDist();            // measure the advance from here
@@ -768,6 +886,7 @@ void loop() {
       }
       break;
 
+    // Follow the tape sideways for FOLLOW_COUNTS (the step over to the next lane)
     case FOLLOW_LINE:
       proxCheck = false;
 
@@ -786,6 +905,7 @@ void loop() {
       }
       break;
 
+    // Turn on the spot until the heading is within TURN_LEAD of the target (it coasts the rest)
     case TURN_RIGHT:
       motors.setSpeeds(TURN_SPEED, -TURN_SPEED);
       if (heading <= targetHeading + TURN_LEAD) finishTurn();
@@ -796,6 +916,7 @@ void loop() {
       if (heading >= targetHeading - TURN_LEAD) finishTurn();
       break;
     
+    // Square up against the tape edge (calls nextAction() itself when done)
     case ALIGN_BACK:
       alignBack(leftDark, rightDark);
       break;
@@ -817,6 +938,7 @@ void loop() {
       }
       break;
 
+    // Finished: motors off, green LED on
     case STOP:
       motors.setSpeeds(0, 0);
       ledGreen(1);                           // home, done
