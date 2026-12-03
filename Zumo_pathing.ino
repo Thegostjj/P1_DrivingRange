@@ -10,7 +10,7 @@ Zumo32U4ButtonA buttonA;
 Zumo32U4ProximitySensors proxSensors;
 
 const bool DEBUG = false;            // true = motors stay off, roll the wheels by hand to calibrate
-const bool PROX_DEBUG = true;
+const bool PROX_DEBUG = false;
 
 
 // ---------- Line sensors: 0 = far left, 1 = middle, 2 = far right ----------
@@ -32,8 +32,8 @@ const uint32_t PROX_COOLDOWN_MS = 1500;  // only used if an object is still ther
 
 // Turning to face an object
 const int      FACE_MIN_SUM     = 7;     // front sensor sum needed to count as "seeing" the object
-const int      FACE_TOLERANCE   = 1;     // front left/right LED counts may differ by this much = facing it
-const int      FACE_TURN_SPEED  = 100;    // keep it slow so the front sensor doesn't skip past the object
+const int      FACE_TOLERANCE   = 0;     // front left/right LED counts may differ by this much = facing it
+const int      FACE_TURN_SPEED  = 120;    // keep it slow so the front sensor doesn't skip past the object
 const uint32_t FACE_TIMEOUT_MS  = 4000;  // give up if the object is never found
 const float    FACE_MAX_TURN    = 120.0; // degrees away from the lane direction before giving up
 const float    FACE_MIN_TURN    = 60.0;  // degrees it must turn towards the object before "facing" counts,
@@ -89,7 +89,7 @@ float heading = 0;                   // positive = turned left
 uint32_t lastMicros = 0;
 
 double Setpoint = 0, Input = 0, Output = 0;
-double Kp = 15, Ki = 0.0, Kd = 1.0;
+double Kp = 20, Ki = 1.0, Kd = 1.0;
 PID myPID(&Input, &Output, &Setpoint, Kp, Ki, Kd, DIRECT);
 
 // ---------- Encoders ----------
@@ -100,9 +100,8 @@ const float KTRIM = 0.2;             // how fast the trim learns
 const float TRIM_MAX = 30;
 
 // ---------- Squaring up against the tape border ----------
-const int   ALIGN_SPEED      = 80;    // wheel speed while squaring up, keep it slow
-const long  ALIGN_MAX_COUNTS = 600;   // per wheel (~4 cm): give up on that side if its edge isn't found within this
-const float ALIGN_MAX_FIX    = 20.0;  // degrees: if the tape edge says the heading is off by more than this, don't trust it
+const int   ALIGN_SPEED      = 100;    // wheel speed while squaring up, keep it slow
+const long  ALIGN_MAX_COUNTS = 1000;   // per wheel (~4 cm): give up on that side if its edge isn't found within this
 const uint8_t ALIGN_CONFIRM  = 2;     // a sensor must see the edge this many samples in a row
 
 bool alignInit = false;
@@ -113,17 +112,25 @@ uint8_t alignSeen[2];                // samples in a row that the edge has been 
 long alignStartDist[2];              // wheel encoder totals when we began
 
 // ---------- The pattern ----------
-enum Action { DRIVE_TO_LINE, TURN_RIGHT, TURN_LEFT, FOLLOW_LINE, ALIGN_BACK, FOLLOW_HOME, STOP };
+enum Action { DRIVE_TO_LINE, TURN_RIGHT, TURN_LEFT,  FOLLOW_LINE,  ALIGN_BACK,  FOLLOW_HOME,  STOP };
+
 const Action SEQUENCE[] = {
-  DRIVE_TO_LINE, ALIGN_BACK, TURN_RIGHT, FOLLOW_LINE, TURN_RIGHT, ALIGN_BACK,
-  DRIVE_TO_LINE, ALIGN_BACK, TURN_LEFT,  FOLLOW_LINE, TURN_LEFT,  ALIGN_BACK
+  DRIVE_TO_LINE, ALIGN_BACK, TURN_RIGHT,  FOLLOW_LINE, TURN_RIGHT,  ALIGN_BACK,
+  DRIVE_TO_LINE, ALIGN_BACK, TURN_LEFT, FOLLOW_LINE, TURN_LEFT, ALIGN_BACK
 };
+
 const uint8_t SEQ_LEN = sizeof(SEQUENCE) / sizeof(SEQUENCE[0]);
 uint8_t seqIndex = 0;
 
+bool reverseRun = false;
+bool reversing = false;
+
+uint8_t reverseReturnIndex = 0;
+
+
 // Used instead of SEQUENCE once all balls are collected: turn left at the tape on the
 // start side, follow it to the home line (a black line across the end of it), then stop.
-const Action HOME_SEQUENCE[] = { TURN_LEFT, FOLLOW_HOME, STOP };
+const Action HOME_SEQUENCE[] = { TURN_RIGHT, FOLLOW_HOME, STOP };
 const uint8_t HOME_LEN = sizeof(HOME_SEQUENCE) / sizeof(HOME_SEQUENCE[0]);
 uint8_t homeIndex = 0;
 
@@ -179,6 +186,16 @@ long avgDist() {
 void resyncEncoders() {
   lastDistLeft = distLeft;
   lastDistRight = distRight;
+}
+
+float angleError(float a, float b)
+{
+    float e = a - b;
+
+    while (e > 180.0) e -= 360.0;
+    while (e <= -180.0) e += 360.0;
+
+    return e;
 }
 
 // Reads the side sensors. Returns true if one of them sees an object, and sets
@@ -288,8 +305,46 @@ void followLine(bool leftDark, bool rightDark) {
 }
 
 // The action we are on: from the normal pattern, or from the way home.
-uint8_t currentAction() {
-  return goingHome ? HOME_SEQUENCE[homeIndex] : SEQUENCE[seqIndex];
+uint8_t currentAction()
+{
+  if (goingHome)
+    return HOME_SEQUENCE[homeIndex];
+
+  Action a = SEQUENCE[seqIndex];
+
+  if (reverseRun)
+  {
+    if (a == TURN_LEFT)  return TURN_RIGHT;
+    if (a == TURN_RIGHT) return TURN_LEFT;
+  }
+
+  return a;
+}
+
+bool endBorderSeen(bool leftDark, bool middleDark, bool rightDark)
+{
+  return leftDark && middleDark && rightDark;
+}
+
+void reversePattern()
+{
+  motors.setSpeeds(0, 0);
+
+  reverseReturnIndex = seqIndex;
+
+  Serial.print(F("REVERSING FROM SEQ "));
+  Serial.println(seqIndex);
+
+  reverseRun = !reverseRun;
+
+  targetHeading += 180.0;
+
+  while (targetHeading > 180.0) targetHeading -= 360.0;
+  while (targetHeading <= -180.0) targetHeading += 360.0;
+
+  reversing = true;
+
+  Serial.println(F("END BORDER DETECTED - REVERSING"));
 }
 
 void startAction() {
@@ -302,6 +357,18 @@ void startAction() {
   resyncEncoders();
   lastFollowMicros = micros();
   alignInit = false;
+
+  Serial.print(F("seq="));
+  Serial.print(seqIndex);
+
+  Serial.print(F(" reverse="));
+  Serial.print(reverseRun);
+
+  Serial.print(F(" action="));
+  Serial.print(currentAction());
+
+  Serial.print(F(" target="));
+  Serial.println(targetHeading);
 }
 
 void nextAction() {
@@ -394,39 +461,61 @@ void alignBack(bool leftDark, bool rightDark) {
   }
 
   int speed[2] = { 0, 0 };
+
   for (uint8_t i = 0; i < 2; i++) {
     if (alignDone[i]) continue;
 
-    bool atEdge = (dark[i] != alignStartDark[i]);        // state flipped = reached the front edge
+    bool atEdge = (dark[i] != alignStartDark[i]);  // state flipped = reached the front edge
     alignSeen[i] = atEdge ? alignSeen[i] + 1 : 0;
 
     if (alignSeen[i] >= ALIGN_CONFIRM) {
       alignDone[i] = true;
       alignFound[i] = true;
-      Serial.print(i == 0 ? F("ALIGN left edge after ") : F("ALIGN right edge after "));
+
+      Serial.print(i == 0 ? F("ALIGN left edge after ")
+                          : F("ALIGN right edge after "));
       Serial.print(labs(dist[i] - alignStartDist[i]));
       Serial.println(F(" counts"));
-    } else if (labs(dist[i] - alignStartDist[i]) >= ALIGN_MAX_COUNTS) {
-      alignDone[i] = true;                               // never found it, stop this wheel
-    } else {
+    }
+    else if (labs(dist[i] - alignStartDist[i]) >= ALIGN_MAX_COUNTS) {
+      alignDone[i] = true;  // never found it, stop this wheel
+    }
+    else {
       speed[i] = alignStartDark[i] ? ALIGN_SPEED : -ALIGN_SPEED;
     }
   }
 
   if (alignDone[0] && alignDone[1]) {
+
     motors.setSpeeds(0, 0);
+
     if (alignFound[0] && alignFound[1]) {
-      float fix = heading - targetHeading;               // how far the gyro was off
-      if (fabs(fix) <= ALIGN_MAX_FIX) {
-        Serial.print(F("ALIGNED, gyro was off by ")); Serial.println(fix);
-        heading = targetHeading;                         // the tape edge is the truth, this also cancels gyro drift
-      } else {
-        Serial.print(F("ALIGN REJECTED, heading off by ")); Serial.println(fix);
-      }
-    } else {
+
+      float fix = heading - targetHeading;
+
+      Serial.print(F("ALIGN CORRECTING "));
+      Serial.println(fix);
+
+      // Tape is the ground truth.
+      heading = targetHeading;
+    }
+    else {
       Serial.println(F("ALIGN FAILED - keeping gyro heading"));
     }
+
     resetPID();
+
+    // Optional advance after alignment
+    long start = avgDist();
+
+    while (avgDist() - start < 200) {
+      updateHeading();
+      updateEncoders();
+      driveStraight(BASE_SPEED);
+    }
+
+    motors.setSpeeds(0, 0);
+
     nextAction();
     return;
   }
@@ -624,6 +713,41 @@ void loop() {
   updateEncoders();
   if (handleProx()) return;       // object sequence running, but the gyro keeps integrating
 
+  if (reversing)
+  {
+      float error = angleError(heading, targetHeading);
+
+      if (fabs(error) <= TURN_LEAD)
+      {
+          motors.setSpeeds(0, 0);
+
+          reversing = false;
+
+          heading = targetHeading;
+          Setpoint = targetHeading;
+
+          resetPID();
+          lastFollowMicros = micros();
+
+          // Skip straight to FOLLOW_LINE
+          seqIndex = reverseReturnIndex;   // FOLLOW_LINE
+
+          Serial.print(F("RETURNING TO SEQ "));
+          Serial.println(reverseReturnIndex);
+
+          segStart = avgDist();
+          lineSeen = false;
+
+          Serial.println(F("REVERSAL COMPLETE"));
+      }
+      else
+      {
+          motors.setSpeeds(TURN_SPEED, -TURN_SPEED);
+      }
+
+      return;
+  }
+
   lineSensors.read(lineSensorValues, QTR_EMITTERS_ON);
   bool leftDark   = lineSensorValues[0] > LINE_THRESHOLD[0];
   bool middleDark = lineSensorValues[1] > LINE_THRESHOLD[1];
@@ -646,8 +770,20 @@ void loop() {
 
     case FOLLOW_LINE:
       proxCheck = false;
+
       followLine(leftDark, rightDark);
-      if (travelled >= FOLLOW_COUNTS) nextAction();
+
+      // End-of-field border.
+      // Only checked while advancing lanes.
+      if (travelled > ARM_COUNTS &&
+          endBorderSeen(leftDark, middleDark, rightDark))
+      {
+        reversePattern();
+      }
+      else if (travelled >= FOLLOW_COUNTS)
+      {
+        nextAction();
+      }
       break;
 
     case TURN_RIGHT:
