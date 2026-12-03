@@ -69,7 +69,7 @@ const int MAX_CORRECTION = 100;
 // ---------- Pattern distances, in encoder counts (tune these) ----------
 const long ARM_COUNTS     = 300;     // after a turn, ignore the line for this long
 const long ADVANCE_COUNTS = 300;     // roll forward after seeing the line so the wheels are over it
-const long FOLLOW_COUNTS  =  1474;     // how far to follow the line before turning back
+const long FOLLOW_COUNTS  =  1105;     // how far to follow the line before turning back (15 cm based on encoder counts.)
 
 // ---------- Turning ----------
 const float TURN_LEAD = 5.0;         // stop turning this many degrees early (coasting)
