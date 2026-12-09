@@ -115,7 +115,7 @@ float heading = 0;                   // positive = turned left
 uint32_t lastMicros = 0;             // time of the previous gyro reading, to get dt
 
 double Setpoint = 0, Input = 0, Output = 0;   // PID: wanted heading, measured heading, correction out
-double Kp = 20, Ki = 1.0, Kd = 1.0;
+double Kp = 20, Ki = 5, Kd = 1.5;
 PID myPID(&Input, &Output, &Setpoint, Kp, Ki, Kd, DIRECT);
 
 // ---------- Encoders ----------
