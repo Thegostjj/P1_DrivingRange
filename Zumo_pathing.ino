@@ -30,10 +30,13 @@ Zumo32U4IMU imu;                       // gyro, used for heading
 Zumo32U4Encoders encoders;             // wheel encoders, used for distance
 Zumo32U4LineSensors lineSensors;
 Zumo32U4ButtonA buttonA;
+Zumo32U4ButtonB buttonB;
 Zumo32U4ProximitySensors proxSensors;
+Zumo32U4Buzzer buzzer;
 
 const bool DEBUG = false;            // true = motors stay off, roll the wheels by hand to calibrate
-const bool PROX_DEBUG = false;       // true = print proximity sensor readings to the Serial Monitor
+const bool PROX_DEBUG = true;       // true = print proximity sensor readings to the Serial Monitor
+bool DEVIATION_TEST = false;
 
 
 // ---------- Line sensors: 0 = far left, 1 = middle, 2 = far right ----------
@@ -44,19 +47,19 @@ uint16_t lineSensorValues[NUM_SENSORS];   // latest raw readings, filled by line
 //   floor  ~ 212-316 / 96-196 / 212-340
 //   black  ~ 1136+  / 704-764 / 1016+
 // Black = reading ABOVE these values (the middle sensor never gets above ~764 on tape, so one shared 800 missed it).
-const uint16_t LINE_THRESHOLD[NUM_SENSORS] = { 700, 450, 680 };
+const uint16_t LINE_THRESHOLD[NUM_SENSORS] = { 1100, 650, 1000 };
 // White = reading BELOW these values (lower = more reflective).
-const uint16_t WHITE_THRESHOLD[NUM_SENSORS] = { 100, 80, 160 };
+const uint16_t WHITE_THRESHOLD[NUM_SENSORS] = { 620, 320, 590 };
 const bool WHITE_NEEDS_ALL = false;   // false = any sensor on white counts as the border, true = all three must be on white
 
 // ---------- Proximity sensors ----------
-const int Prox_Limit = 7;                // side sensor sum (both LED sides) at or above this = object
+const int Prox_Limit[2] = { 6, 5 };                // side sensor sum (both LED sides) at or above this = object
 const uint32_t PROX_COOLDOWN_MS = 1500;  // only used if an object is still there after MAX_OBJECT_CYCLES
 
 // Turning to face an object
 const int      FACE_MIN_SUM     = 7;     // front sensor sum needed to count as "seeing" the object
-const int      FACE_TOLERANCE   = 0;     // front left/right LED counts may differ by this much = facing it
-const int      FACE_TURN_SPEED  = 120;    // keep it slow so the front sensor doesn't skip past the object
+const int      FACE_TOLERANCE   = 1;     // front left/right LED counts may differ by this much = facing it
+const int      FACE_TURN_SPEED  = 100;    // keep it slow so the front sensor doesn't skip past the object
 const uint32_t FACE_TIMEOUT_MS  = 4000;  // give up if the object is never found
 const float    FACE_MAX_TURN    = 120.0; // degrees away from the lane direction before giving up
 const float    FACE_MIN_TURN    = 60.0;  // degrees it must turn towards the object before "facing" counts,
@@ -84,6 +87,10 @@ uint32_t proxIgnoreUntil = 0;            // don't trigger on objects before this
 bool proxArmed = true;                   // after a stubborn object, the sides must clear before triggering again
 bool proxCheck = true;                   // true = object detection is on (only while driving to the line)
 uint32_t lastProxPrint = 0;              // rate limiter for the PROX_DEBUG printing
+const long PAST_WHITE_COUNTS = 370;   // keep driving this far after first seeing white (~5 cm)
+
+bool  whiteReached = false;           // true once white has been seen during this approach
+long  whiteDist = 0;                  // encoder average at the moment white was first seen
 
 // ---------- Speeds ----------
 const int BASE_SPEED = 120;          // 0-400, normal driving speed
@@ -93,7 +100,7 @@ const int MAX_CORRECTION = 100;      // largest speed difference the PID may add
 // ---------- Pattern distances, in encoder counts (tune these) ----------
 const long ARM_COUNTS     = 300;     // after a turn, ignore the line for this long
 const long ADVANCE_COUNTS = 300;     // roll forward after seeing the line so the wheels are over it
-const long FOLLOW_COUNTS  =  1105;     // how far to follow the line before turning back (15 cm based on encoder counts.)
+const long FOLLOW_COUNTS  =  1621;     // how far to follow the line before turning back (22 cm based on encoder counts.)
 
 // ---------- Turning ----------
 const float TURN_LEAD = 5.0;         // stop turning this many degrees early (coasting)
@@ -115,7 +122,7 @@ float heading = 0;                   // positive = turned left
 uint32_t lastMicros = 0;             // time of the previous gyro reading, to get dt
 
 double Setpoint = 0, Input = 0, Output = 0;   // PID: wanted heading, measured heading, correction out
-double Kp = 20, Ki = 5, Kd = 1.5;
+double Kp = 4, Ki = 10, Kd = 2;
 PID myPID(&Input, &Output, &Setpoint, Kp, Ki, Kd, DIRECT);
 
 // ---------- Encoders ----------
@@ -136,6 +143,14 @@ bool alignDone[2];                   // this side is finished (edge found, or ga
 bool alignFound[2];                  // this side really found the edge
 uint8_t alignSeen[2];                // samples in a row that the edge has been seen
 long alignStartDist[2];              // wheel encoder totals when we began
+
+// ---------- Charge readings ------------
+const uint16_t MAX_SAMPLES = 300;          // 300 s at 1 Hz
+const uint16_t SAMPLE_INTERVAL_MS = 1000;
+
+uint16_t samples[MAX_SAMPLES];
+uint16_t sampleCount = 0;
+uint32_t lastSample = 0;
 
 // ---------- The pattern ----------
 // Every step of the route is one of these actions.
@@ -268,7 +283,7 @@ bool sideObjectSeen() {
     Serial.print(F(" R=")); Serial.println(rightSide);
   }
 
-  if (leftSide >= Prox_Limit || rightSide >= Prox_Limit) {
+  if (leftSide >= Prox_Limit[0] || rightSide >= Prox_Limit[1]) {
     faceDir = (leftSide > rightSide) ? +1 : -1;
     return true;
   }
@@ -318,7 +333,7 @@ void driveStraight(int baseSpeed) {
     double correction = Output;
 
     // How far each wheel travelled since the last update
-    long dL = distLeft - lastDistLeft;
+    long dL = distLeft - lastDistLeft;  
     long dR = distRight - lastDistRight;
     resyncEncoders();
     if (forwards && fabs(Output) < 15) {   // only learn while actually going straight forwards
@@ -669,7 +684,11 @@ bool handleProx() {
         approachHeading = heading;               // drive straight along the way we are facing
         resetPIDTo(approachHeading);
         approachStart = avgDist();               // remember where the drive began
+        whiteReached = false;
         resyncEncoders();
+        buzzer.play("c");
+        buttonA.waitForButton(); 
+        lastMicros = micros();
         proxState = PROX_APPROACHING;
         Serial.println(F("FACING OBJECT - DRIVING TO IT"));
       } else if (timedOut || tooFar) {
@@ -688,20 +707,26 @@ bool handleProx() {
     // ---- Push the object forwards until the white border is reached ----
     case PROX_APPROACHING: {
       lineSensors.read(lineSensorValues, QTR_EMITTERS_ON);
-      long driven = avgDist() - approachStart;   // encoder steps counted so far
+      long driven = avgDist() - approachStart;
       bool w0 = lineSensorValues[0] < WHITE_THRESHOLD[0];
       bool w1 = lineSensorValues[1] < WHITE_THRESHOLD[1];
       bool w2 = lineSensorValues[2] < WHITE_THRESHOLD[2];
       bool white = WHITE_NEEDS_ALL ? (w0 && w1 && w2) : (w0 || w1 || w2);
 
-      if (white || driven >= APPROACH_MAX_COUNTS) {
-        // Reached the white (or drove as far as allowed): stop and head back
+      // Latch the first moment white is seen, then keep going a bit further
+      if (!whiteReached && white) {
+        whiteReached = true;
+        whiteDist = avgDist();
+      }
+      bool pastWhite = whiteReached && (avgDist() - whiteDist >= PAST_WHITE_COUNTS);
+
+      if (pastWhite || driven >= APPROACH_MAX_COUNTS) {
         motors.setSpeeds(0, 0);
         resetPIDTo(approachHeading);
         resyncEncoders();
         proxState = PROX_BACKING;
-        if (white) {
-          ballsCollected++;                      // pushed it all the way to the white: one more collected
+        if (whiteReached) {
+          ballsCollected++;
           Serial.print(F("BALL "));
           Serial.print(ballsCollected);
           Serial.print('/');
@@ -772,6 +797,33 @@ bool handleProx() {
   return true;
 }
 
+
+void startLogging() {
+  sampleCount = 0;
+  lastSample = millis();
+  samples[sampleCount++] = readBatteryMillivolts();   // rest voltage before run
+}
+
+// Call this as often as possible from loop() or your control code
+void logBattery() {
+  if (sampleCount < MAX_SAMPLES && millis() - lastSample >= SAMPLE_INTERVAL_MS) {
+    lastSample += SAMPLE_INTERVAL_MS;
+    samples[sampleCount++] = readBatteryMillivolts();
+  }
+}
+
+void dumpLog() {
+  while (!Serial) {}                       // wait until the serial monitor is open
+  Serial.println(F("t_s,battery_mV"));
+  for (uint16_t i = 0; i < sampleCount; i++) {
+    Serial.print(i * (SAMPLE_INTERVAL_MS / 1000));
+    Serial.print(',');
+    Serial.println(samples[i]);
+  }
+}
+
+
+
 // ---------------------------------------------------------------------------
 //  Arduino entry points
 // ---------------------------------------------------------------------------
@@ -809,6 +861,8 @@ void setup() {
   buttonA.waitForButton();     // place the robot on the start spot, then press A
   delay(1000);
 
+  startLogging();
+
   // Start state: facing "forward" = heading 0
   heading = 0;
   targetHeading = 0;
@@ -819,11 +873,29 @@ void setup() {
   startAction();
 }
 
+uint32_t lastPrint = 0;
+
 void loop() {
   // These two must run every loop so heading and distance are always up to date
   updateHeading();
   updateEncoders();
+  logBattery();
+
   if (handleProx()) return;       // object sequence running, but the gyro keeps integrating
+
+  if (DEVIATION_TEST) {
+    proxCheck = false;                    // don't let the proximity sensors interrupt the test
+
+    for (int i = 0; i < 5896; i++) {      // i was uninitialised before
+      updateHeading();                    // the gyro/encoders must keep updating,
+      updateEncoders();                   // otherwise driveStraight() has nothing to work with
+      driveStraight(BASE_SPEED);
+    }
+
+    DEVIATION_TEST = false;                 // run the test only once
+    goingHome = true;                     // makes currentAction() read from HOME_SEQUENCE
+    homeIndex = HOME_LEN - 1;             // last entry = STOP
+  }
 
   // ---- 180 degree turn after hitting the end border ----
   if (reversing)
@@ -868,6 +940,19 @@ void loop() {
   bool middleDark = lineSensorValues[1] > LINE_THRESHOLD[1];
   bool rightDark  = lineSensorValues[2] > LINE_THRESHOLD[2];
   long travelled  = avgDist() - segStart;   // counts driven since the current action began
+
+  /*if (millis() - lastPrint >= 200) {
+      lastPrint = millis();
+      lineSensors.read(lineSensorValues, QTR_EMITTERS_ON);
+
+      Serial.print(F("left: "));   Serial.print(distLeft);
+      Serial.print(F("  right: ")); Serial.print(distRight);
+      Serial.print(F("  avg: "));   Serial.print(avgDist());
+      Serial.print(F("  | line: "));
+      Serial.print(lineSensorValues[0]); Serial.print(' ');
+      Serial.print(lineSensorValues[1]); Serial.print(' ');
+      Serial.println(lineSensorValues[2]);
+    }*/
 
   // ---- Do whatever the current action says ----
   switch (currentAction()) {
@@ -942,6 +1027,9 @@ void loop() {
     case STOP:
       motors.setSpeeds(0, 0);
       ledGreen(1);                           // home, done
+      if (buttonB.getSingleDebouncedPress()) {
+        dumpLog();
+      }
       break;
   }
 }
