@@ -903,46 +903,49 @@ void loop() {
 
   if (TURN_TEST) {
     proxCheck = false;
+    Serial.println("Begining turn test.")
 
-    if (buttonA.getSingleDebouncedPress()) {            // A = left
-      targetHeading += TURN_TEST_ANGLE;
+    while(turned == false){
+      if (buttonA.getSingleDebouncedPress()) {            // A = left
+        targetHeading += TURN_TEST_ANGLE;
 
-      // same logic as case TURN_LEFT
-      motors.setSpeeds(-TURN_SPEED, TURN_SPEED);
-      while (heading < targetHeading - TURN_LEAD) {
-        updateHeading();
+        // same logic as case TURN_LEFT
+        motors.setSpeeds(-TURN_SPEED, TURN_SPEED);
+        while (heading < targetHeading - TURN_LEAD) {
+          updateHeading();
+        }
+        motors.setSpeeds(0, 0);
+
+        // let it coast, keep reading the gyro so we see where it really ends up
+        uint32_t t = millis();
+        while (millis() - t < 400) updateHeading();
+
+        Serial.print("LEFT  target: ");  Serial.print(targetHeading);
+        Serial.print("  actual: ");      Serial.print(heading);
+        Serial.print("  error: ");       Serial.println(heading - targetHeading);
+
+        Turned = true;
       }
-      motors.setSpeeds(0, 0);
 
-      // let it coast, keep reading the gyro so we see where it really ends up
-      uint32_t t = millis();
-      while (millis() - t < 400) updateHeading();
+      if (buttonB.getSingleDebouncedPress()) {            // B = right
+        targetHeading -= TURN_TEST_ANGLE;
 
-      Serial.print("LEFT  target: ");  Serial.print(targetHeading);
-      Serial.print("  actual: ");      Serial.print(heading);
-      Serial.print("  error: ");       Serial.println(heading - targetHeading);
+        // same logic as case TURN_RIGHT
+        motors.setSpeeds(TURN_SPEED, -TURN_SPEED);
+        while (heading > targetHeading + TURN_LEAD) {
+          updateHeading();
+        }
+        motors.setSpeeds(0, 0);
 
-      Turned = true;
-    }
+        uint32_t t = millis();
+        while (millis() - t < 400) updateHeading();
 
-    if (buttonB.getSingleDebouncedPress()) {            // B = right
-      targetHeading -= TURN_TEST_ANGLE;
+        Serial.print("RIGHT target: ");  Serial.print(targetHeading);
+        Serial.print("  actual: ");      Serial.print(heading);
+        Serial.print("  error: ");       Serial.println(heading - targetHeading);
 
-      // same logic as case TURN_RIGHT
-      motors.setSpeeds(TURN_SPEED, -TURN_SPEED);
-      while (heading > targetHeading + TURN_LEAD) {
-        updateHeading();
+        Turned = true;
       }
-      motors.setSpeeds(0, 0);
-
-      uint32_t t = millis();
-      while (millis() - t < 400) updateHeading();
-
-      Serial.print("RIGHT target: ");  Serial.print(targetHeading);
-      Serial.print("  actual: ");      Serial.print(heading);
-      Serial.print("  error: ");       Serial.println(heading - targetHeading);
-
-      Turned = true;
     }
 
     if (Turned == true) {            // C = end the test
