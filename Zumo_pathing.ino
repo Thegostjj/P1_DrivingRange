@@ -35,8 +35,12 @@ Zumo32U4ProximitySensors proxSensors;
 Zumo32U4Buzzer buzzer;
 
 const bool DEBUG = false;            // true = motors stay off, roll the wheels by hand to calibrate
-const bool PROX_DEBUG = true;       // true = print proximity sensor readings to the Serial Monitor
+const bool PROX_DEBUG = false;       // true = print proximity sensor readings to the Serial Monitor
 bool DEVIATION_TEST = false;
+
+bool TURN_TEST = true;
+bool Turned = false;
+const float TURN_TEST_ANGLE = 90.0;   // degrees per button press
 
 
 // ---------- Line sensors: 0 = far left, 1 = middle, 2 = far right ----------
@@ -122,7 +126,7 @@ float heading = 0;                   // positive = turned left
 uint32_t lastMicros = 0;             // time of the previous gyro reading, to get dt
 
 double Setpoint = 0, Input = 0, Output = 0;   // PID: wanted heading, measured heading, correction out
-double Kp = 4, Ki = 20, Kd = 2;
+double Kp = 4, Ki = 10, Kd = 2;
 PID myPID(&Input, &Output, &Setpoint, Kp, Ki, Kd, DIRECT);
 
 // ---------- Encoders ----------
@@ -896,6 +900,58 @@ void loop() {
     goingHome = true;                     // makes currentAction() read from HOME_SEQUENCE
     homeIndex = HOME_LEN - 1;             // last entry = STOP
   }
+
+  if (TURN_TEST) {
+    proxCheck = false;
+
+    if (buttonA.getSingleDebouncedPress()) {            // A = left
+      targetHeading += TURN_TEST_ANGLE;
+
+      // same logic as case TURN_LEFT
+      motors.setSpeeds(-TURN_SPEED, TURN_SPEED);
+      while (heading < targetHeading - TURN_LEAD) {
+        updateHeading();
+      }
+      motors.setSpeeds(0, 0);
+
+      // let it coast, keep reading the gyro so we see where it really ends up
+      uint32_t t = millis();
+      while (millis() - t < 400) updateHeading();
+
+      Serial.print("LEFT  target: ");  Serial.print(targetHeading);
+      Serial.print("  actual: ");      Serial.print(heading);
+      Serial.print("  error: ");       Serial.println(heading - targetHeading);
+
+      Turned = true;
+    }
+
+    if (buttonB.getSingleDebouncedPress()) {            // B = right
+      targetHeading -= TURN_TEST_ANGLE;
+
+      // same logic as case TURN_RIGHT
+      motors.setSpeeds(TURN_SPEED, -TURN_SPEED);
+      while (heading > targetHeading + TURN_LEAD) {
+        updateHeading();
+      }
+      motors.setSpeeds(0, 0);
+
+      uint32_t t = millis();
+      while (millis() - t < 400) updateHeading();
+
+      Serial.print("RIGHT target: ");  Serial.print(targetHeading);
+      Serial.print("  actual: ");      Serial.print(heading);
+      Serial.print("  error: ");       Serial.println(heading - targetHeading);
+
+      Turned = true;
+    }
+
+    if (Turned == true) {            // C = end the test
+      TURN_TEST = false;
+      goingHome = true;
+      homeIndex = HOME_LEN - 1;
+      Turned = false;
+    }
+}
 
   // ---- 180 degree turn after hitting the end border ----
   if (reversing)
