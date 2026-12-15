@@ -903,9 +903,9 @@ void loop() {
 
   if (TURN_TEST) {
     proxCheck = false;
-    Serial.println("Begining turn test.")
+    Serial.println("Begining turn test.");
 
-    while(turned == false){
+    while(Turned == false){
       if (buttonA.getSingleDebouncedPress()) {            // A = left
         targetHeading += TURN_TEST_ANGLE;
 
